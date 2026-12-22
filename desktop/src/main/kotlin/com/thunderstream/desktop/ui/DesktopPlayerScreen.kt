@@ -111,6 +111,7 @@ import com.thunderstream.app.subtitle.SubtitleSyncConfig
 import com.thunderstream.app.subtitle.SubtitleSyncEngine
 import com.thunderstream.app.subtitle.VideoTitleParser
 import com.thunderstream.app.ui.FormatUtils
+import com.thunderstream.desktop.data.SavedSubtitlePref
 import com.thunderstream.desktop.engine.DesktopDownloadCoordinator
 import com.thunderstream.desktop.platform.WindowsSystemActions
 import com.thunderstream.desktop.player.DesktopVlcPlayerController
@@ -141,10 +142,17 @@ fun DesktopPlayerScreen(
     val allTasks by coordinator.tasks.collectAsState()
     val activeTask = remember(allTasks, target.taskId) { allTasks.firstOrNull { it.id == target.taskId } }
 
-    val playerController = remember { DesktopVlcPlayerController() }
+    val playerController = remember { DesktopVlcPlayerController(initialVolumePercent = coordinator.store.currentConfig.lastVolumePercent) }
     val playerState by playerController.state.collectAsState()
     val videoFrame by playerController.videoFrame.collectAsState()
     val subtitleRepo = remember { SubtitleSearchRepository() }
+    val mediaSubtitleKey = remember(target.taskId, target.fileIndex, target.localFilePath) {
+        if (target.taskId.startsWith("local_") && !target.localFilePath.isNullOrBlank()) {
+            "local:${File(target.localFilePath).absolutePath.lowercase()}"
+        } else {
+            "task:${target.taskId}:${target.fileIndex}"
+        }
+    }
 
     val focusRequester = remember { FocusRequester() }
 
@@ -193,13 +201,68 @@ fun DesktopPlayerScreen(
         }
     }
 
-    // Start playback and scan sidecar subtitles
+    // Start playback, scan sidecar subtitles, and auto-restore last selected subtitle + sync settings!
     LaunchedEffect(target.mediaUri) {
         playerController.openMedia(target.mediaUri, target.isLiveStreamProxy)
         sidecarSubtitles = withContext(Dispatchers.IO) {
             coordinator.findSidecarSubtitles(target.taskId, target.localFilePath)
         }
+        val savedPref = withContext(Dispatchers.IO) {
+            coordinator.store.getSavedSubtitle(mediaSubtitleKey)
+        }
+        if (savedPref != null) {
+            val cachedFile = File(savedPref.cachedSrtPath)
+            if (cachedFile.exists() && cachedFile.length() > 0L) {
+                val restored = withContext(Dispatchers.IO) {
+                    runCatching { SubtitleParser.parseBytes(cachedFile.readBytes(), cachedFile.name) }.getOrNull()
+                }
+                val cues = restored?.cues.orEmpty()
+                if (cues.isNotEmpty()) {
+                    subtitleCues = cues
+                    subtitleName = savedPref.subtitleName
+                    syncConfig = SubtitleSyncConfig(
+                        speed = savedPref.speed,
+                        offsetMs = savedPref.offsetMs,
+                        anchorVideoMs = savedPref.anchorVideoMs,
+                        fontSizeSp = savedPref.fontSizeSp,
+                        visible = savedPref.visible
+                    )
+                    flashToast("已自动加载上次字幕：${savedPref.subtitleName}")
+                }
+            }
+        }
         runCatching { focusRequester.requestFocus() }
+    }
+
+    // Persist subtitle sync tweaks (offset / speed / anchor / font size / visibility) with 400ms debounce
+    LaunchedEffect(subtitleName, syncConfig) {
+        val currentName = subtitleName ?: return@LaunchedEffect
+        val existing = coordinator.store.getSavedSubtitle(mediaSubtitleKey) ?: return@LaunchedEffect
+        delay(400L)
+        withContext(Dispatchers.IO) {
+            coordinator.store.saveSubtitlePref(
+                existing.copy(
+                    subtitleName = currentName,
+                    offsetMs = syncConfig.offsetMs,
+                    speed = syncConfig.speed,
+                    anchorVideoMs = syncConfig.anchorVideoMs,
+                    fontSizeSp = syncConfig.fontSizeSp,
+                    visible = syncConfig.visible,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
+    // Persist volume changes cleanly (debounced 500ms) so next playback remembers preferred volume
+    LaunchedEffect(playerState.volume) {
+        delay(500L)
+        val vol = playerState.volume
+        if (vol != coordinator.store.currentConfig.lastVolumePercent) {
+            withContext(Dispatchers.IO) {
+                coordinator.store.updateConfig { it.copy(lastVolumePercent = vol) }
+            }
+        }
     }
 
     DisposableEffect(Unit) {
@@ -266,6 +329,29 @@ fun DesktopPlayerScreen(
         }
     }
 
+    fun persistSubtitleCues(name: String, cues: List<SubtitleCue>, cfg: SubtitleSyncConfig) {
+        scope.launch(Dispatchers.IO) {
+            runCatching {
+                val hashKey = Integer.toHexString(mediaSubtitleKey.hashCode())
+                val cacheFile = File(coordinator.store.subtitlesCacheDir, "sub_${hashKey}.srt")
+                cacheFile.parentFile?.mkdirs()
+                cacheFile.writeText(serializeCuesToSrt(cues), Charsets.UTF_8)
+                coordinator.store.saveSubtitlePref(
+                    SavedSubtitlePref(
+                        mediaKey = mediaSubtitleKey,
+                        subtitleName = name,
+                        cachedSrtPath = cacheFile.absolutePath,
+                        offsetMs = cfg.offsetMs,
+                        speed = cfg.speed,
+                        anchorVideoMs = cfg.anchorVideoMs,
+                        fontSizeSp = cfg.fontSizeSp,
+                        visible = cfg.visible
+                    )
+                )
+            }
+        }
+    }
+
     fun applySidecarFile(file: File) {
         scope.launch {
             isApplyingSub = true
@@ -275,9 +361,11 @@ fun DesktopPlayerScreen(
             isApplyingSub = false
             val cues = parsed?.cues.orEmpty()
             if (cues.isNotEmpty()) {
+                val nextCfg = syncConfig.copy(visible = true, offsetMs = 0L, speed = 1.0f, anchorVideoMs = 0L)
                 subtitleCues = cues
                 subtitleName = file.name
-                syncConfig = syncConfig.copy(visible = true, offsetMs = 0L, speed = 1.0f, anchorVideoMs = 0L)
+                syncConfig = nextCfg
+                persistSubtitleCues(file.name, cues, nextCfg)
                 activeDrawer = ActiveSideDrawer.NONE
                 flashToast("已加载字幕：${file.name}（${cues.size} 条）")
             } else {
@@ -785,9 +873,11 @@ fun DesktopPlayerScreen(
                                     }
                                     isApplyingSub = false
                                     trackRes.onSuccess { track ->
+                                        val nextCfg = syncConfig.copy(visible = true, offsetMs = 0L, speed = 1.0f, anchorVideoMs = 0L)
                                         subtitleCues = track.cues
                                         subtitleName = result.title
-                                        syncConfig = syncConfig.copy(visible = true, offsetMs = 0L, speed = 1.0f, anchorVideoMs = 0L)
+                                        syncConfig = nextCfg
+                                        persistSubtitleCues(result.title, track.cues, nextCfg)
                                         activeDrawer = ActiveSideDrawer.NONE
                                         flashToast("已应用字幕：${result.title}（${track.cues.size} 条）")
                                     }.onFailure { err ->
@@ -1156,4 +1246,23 @@ private fun SubtitleSyncDrawer(
             valueRange = 14f..48f
         )
     }
+}
+
+private fun serializeCuesToSrt(cues: List<SubtitleCue>): String {
+    val sb = StringBuilder(cues.size * 64)
+    for ((idx, cue) in cues.withIndex()) {
+        sb.append(idx + 1).append('\n')
+        sb.append(formatSrtTime(cue.startMs)).append(" --> ").append(formatSrtTime(cue.endMs)).append('\n')
+        sb.append(cue.text).append("\n\n")
+    }
+    return sb.toString()
+}
+
+private fun formatSrtTime(ms: Long): String {
+    val safe = ms.coerceAtLeast(0L)
+    val hours = safe / 3_600_000L
+    val mins = (safe % 3_600_000L) / 60_000L
+    val secs = (safe % 60_000L) / 1_000L
+    val millis = safe % 1_000L
+    return String.format(Locale.US, "%02d:%02d:%02d,%03d", hours, mins, secs, millis)
 }

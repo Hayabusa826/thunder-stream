@@ -99,8 +99,8 @@ object LibVlcLocator {
  * Full-format Windows LibVLC controller rendering decoded BGRA frames directly into a
  * Compose Skia ImageBitmap so HUD controls and styled subtitles layer transparently at 60fps.
  */
-class DesktopVlcPlayerController {
-    private val _state = MutableStateFlow(DesktopPlayerState())
+class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
+    private val _state = MutableStateFlow(DesktopPlayerState(volume = initialVolumePercent.coerceIn(0, 150)))
     val state: StateFlow<DesktopPlayerState> = _state.asStateFlow()
 
     private val _videoFrame = MutableStateFlow<ImageBitmap?>(null)
@@ -109,6 +109,11 @@ class DesktopVlcPlayerController {
     private var factory: MediaPlayerFactory? = null
     private var mediaPlayer: EmbeddedMediaPlayer? = null
     private val released = AtomicBoolean(false)
+
+    // Track desired audio state & re-apply once Windows WASAPI audio output stream is actually active
+    @Volatile private var desiredVolume: Int = initialVolumePercent.coerceIn(0, 150)
+    @Volatile private var desiredMuted: Boolean = false
+    @Volatile private var volumeSyncRemainingTicks: Int = 0
 
     // Frame buffer synchronization (VLC native decode thread -> Compose Skia Bitmap)
     private val frameLock = Any()
@@ -208,6 +213,8 @@ class DesktopVlcPlayerController {
 
             player.events().addMediaPlayerEventListener(object : MediaPlayerEventAdapter() {
                 override fun playing(mp: MediaPlayer) {
+                    volumeSyncRemainingTicks = 4
+                    syncAudioStateAsync(mp)
                     _state.update {
                         it.copy(
                             isPlaying = true,
@@ -242,6 +249,9 @@ class DesktopVlcPlayerController {
                 }
 
                 override fun timeChanged(mp: MediaPlayer, newTime: Long) {
+                    if (volumeSyncRemainingTicks > 0) {
+                        syncAudioStateAsync(mp, decrementOnActiveAudio = true)
+                    }
                     _state.update { it.copy(positionMs = newTime.coerceAtLeast(0L)) }
                 }
 
@@ -293,9 +303,33 @@ class DesktopVlcPlayerController {
         }.getOrDefault(emptyList())
     }
 
+    private fun syncAudioStateAsync(mp: MediaPlayer, decrementOnActiveAudio: Boolean = false) {
+        val targetVol = desiredVolume
+        val targetMute = desiredMuted
+        val targetRate = _state.value.playbackRate
+        mp.submit {
+            if (released.get()) return@submit
+            runCatching {
+                val currentVol = mp.audio().volume()
+                mp.audio().setMute(targetMute)
+                if (!targetMute) {
+                    mp.audio().setVolume(targetVol)
+                }
+                if (kotlin.math.abs(mp.status().rate() - targetRate) > 0.01f) {
+                    mp.controls().setRate(targetRate)
+                }
+                // Only count down retries after WASAPI audio sink is actually created (volume >= 0)
+                if (decrementOnActiveAudio && currentVol >= 0 && volumeSyncRemainingTicks > 0) {
+                    volumeSyncRemainingTicks--
+                }
+            }
+        }
+    }
+
     fun openMedia(uriOrPath: String, isLiveStreamProxy: Boolean) {
         val player = mediaPlayer ?: return
         _videoFrame.value = null
+        volumeSyncRemainingTicks = 6
         _state.update {
             it.copy(
                 isBuffering = true,
@@ -317,9 +351,7 @@ class DesktopVlcPlayerController {
         options += ":no-sub-autodetect-file"
 
         player.media().play(uriOrPath, *options.toTypedArray())
-        player.audio().setVolume(_state.value.volume)
-        player.audio().setMute(_state.value.isMuted)
-        player.controls().setRate(_state.value.playbackRate)
+        syncAudioStateAsync(player)
     }
 
     fun play() {
@@ -360,18 +392,27 @@ class DesktopVlcPlayerController {
 
     fun setVolume(volumePercent: Int) {
         val clamped = volumePercent.coerceIn(0, 150)
-        mediaPlayer?.audio()?.setVolume(clamped)
-        if (clamped > 0 && _state.value.isMuted) {
+        desiredVolume = clamped
+        volumeSyncRemainingTicks = 0
+        if (clamped > 0 && desiredMuted) {
+            desiredMuted = false
             mediaPlayer?.audio()?.setMute(false)
+            mediaPlayer?.audio()?.setVolume(clamped)
             _state.update { it.copy(volume = clamped, isMuted = false) }
         } else {
+            mediaPlayer?.audio()?.setVolume(clamped)
             _state.update { it.copy(volume = clamped) }
         }
     }
 
     fun toggleMute() {
-        val next = !_state.value.isMuted
+        val next = !desiredMuted
+        desiredMuted = next
+        volumeSyncRemainingTicks = 0
         mediaPlayer?.audio()?.setMute(next)
+        if (!next) {
+            mediaPlayer?.audio()?.setVolume(desiredVolume)
+        }
         _state.update { it.copy(isMuted = next) }
     }
 

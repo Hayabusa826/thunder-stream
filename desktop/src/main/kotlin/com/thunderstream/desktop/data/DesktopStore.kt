@@ -35,7 +35,8 @@ data class DesktopAppConfig(
     val preferredSubtitleLang: String = "zh",
     val maxBtConnections: Int = 400,
     val defaultSubtitleFontSizeSp: Int = 24,
-    val downloadRootDir: String = defaultDownloadsDirectory().absolutePath
+    val downloadRootDir: String = defaultDownloadsDirectory().absolutePath,
+    val lastVolumePercent: Int = 100
 ) {
     fun toSharedAppSettings(): AppSettings = AppSettings(
         openSubtitlesApiKey = openSubtitlesApiKey,
@@ -46,6 +47,19 @@ data class DesktopAppConfig(
         defaultSubtitleFontSizeSp = defaultSubtitleFontSizeSp
     )
 }
+
+@Serializable
+data class SavedSubtitlePref(
+    val mediaKey: String,
+    val subtitleName: String,
+    val cachedSrtPath: String,
+    val offsetMs: Long = 0L,
+    val speed: Float = 1.0f,
+    val anchorVideoMs: Long = 0L,
+    val fontSizeSp: Int = 24,
+    val visible: Boolean = true,
+    val updatedAt: Long = System.currentTimeMillis()
+)
 
 fun defaultAppDataDir(): File {
     val appData = System.getenv("APPDATA")?.takeIf { it.isNotBlank() }
@@ -67,8 +81,11 @@ class DesktopStore(private val dataDir: File = defaultAppDataDir()) {
 
     private val tasksFile = File(dataDir, "tasks.json")
     private val settingsFile = File(dataDir, "settings.json")
+    private val subtitlesIndexFile = File(dataDir, "subtitles.json")
+    val subtitlesCacheDir: File = File(dataDir, "subtitles").apply { mkdirs() }
     private val taskLock = Any()
     private val settingsLock = Any()
+    private val subtitleLock = Any()
 
     private val _config = MutableStateFlow(loadConfigFromDisk())
     val configFlow: StateFlow<DesktopAppConfig> = _config.asStateFlow()
@@ -77,6 +94,25 @@ class DesktopStore(private val dataDir: File = defaultAppDataDir()) {
         get() = _config.value
 
     private var cachedTasks: MutableList<DesktopTaskRecord> = loadTasksFromDisk().toMutableList()
+    private var cachedSubtitles: MutableMap<String, SavedSubtitlePref> = loadSubtitlesFromDisk().toMutableMap()
+
+    fun getSavedSubtitle(mediaKey: String): SavedSubtitlePref? = synchronized(subtitleLock) {
+        cachedSubtitles[mediaKey]
+    }
+
+    fun saveSubtitlePref(pref: SavedSubtitlePref) {
+        synchronized(subtitleLock) {
+            cachedSubtitles[pref.mediaKey] = pref
+            atomicWrite(subtitlesIndexFile, json.encodeToString(cachedSubtitles))
+        }
+    }
+
+    private fun loadSubtitlesFromDisk(): Map<String, SavedSubtitlePref> {
+        if (!subtitlesIndexFile.exists()) return emptyMap()
+        return runCatching {
+            json.decodeFromString<Map<String, SavedSubtitlePref>>(subtitlesIndexFile.readText(Charsets.UTF_8))
+        }.getOrDefault(emptyMap())
+    }
 
     fun getAllTasks(): List<DesktopTaskRecord> = synchronized(taskLock) {
         cachedTasks.sortedByDescending { it.createdAt }
@@ -142,7 +178,8 @@ class DesktopStore(private val dataDir: File = defaultAppDataDir()) {
                     assrtToken = cfg.assrtToken.trim(),
                     maxBtConnections = cfg.maxBtConnections.coerceIn(100, 800),
                     defaultSubtitleFontSizeSp = cfg.defaultSubtitleFontSizeSp.coerceIn(14, 48),
-                    downloadRootDir = dir
+                    downloadRootDir = dir,
+                    lastVolumePercent = cfg.lastVolumePercent.coerceIn(0, 150)
                 )
             }
             _config.value = updated
