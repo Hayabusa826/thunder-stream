@@ -99,7 +99,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.thunderstream.app.data.AppSettings
 import com.thunderstream.app.data.SettingsRepository
 import com.thunderstream.app.engine.DownloadCoordinator
+import com.thunderstream.app.player.SubtitleTrackOption
 import com.thunderstream.app.player.VlcPlayerController
+import com.thunderstream.app.subtitle.AndroidSavedSubtitlePref
+import com.thunderstream.app.subtitle.AndroidSubtitlePrefsStore
 import com.thunderstream.app.subtitle.ParsedSubtitleTrack
 import com.thunderstream.app.subtitle.SubtitleParser
 import com.thunderstream.app.subtitle.SubtitleSearchItem
@@ -140,6 +143,8 @@ fun PlayerScreen(
 
     val controller = remember { VlcPlayerController(context) }
     val playback by controller.state.collectAsState()
+    val subtitlePrefsStore = remember(context) { AndroidSubtitlePrefsStore(context) }
+    val mediaSubtitleKey = remember(taskId, fileIndex) { "task:$taskId:$fileIndex" }
 
     // Subtitle state
     var loadedSubtitle by remember { mutableStateOf<ParsedSubtitleTrack?>(null) }
@@ -176,6 +181,54 @@ fun PlayerScreen(
     var gestureSeekFraction by remember { mutableStateOf<Float?>(null) }
     val audioManager = remember { context.getSystemService(Context.AUDIO_SERVICE) as AudioManager }
 
+    fun applyExternalSubtitleTrack(track: ParsedSubtitleTrack, toastPrefix: String) {
+        val nextCfg = syncConfig.copy(visible = true, offsetMs = 0L, speed = 1.0f, anchorVideoMs = 0L)
+        loadedSubtitle = track
+        syncConfig = nextCfg
+        controller.disableEmbeddedSubtitles()
+        showSubSearchSheet = false
+        statusToast = "$toastPrefix：${track.name} (${track.cues.size} 条)"
+        scope.launch(Dispatchers.IO) {
+            subtitlePrefsStore.saveExternalSubtitle(mediaSubtitleKey, track.name, track.cues, nextCfg)
+        }
+    }
+
+    fun selectEmbeddedTrack(track: SubtitleTrackOption) {
+        controller.selectEmbeddedSubtitleTrack(track.id)
+        syncConfig = syncConfig.copy(visible = false)
+        showSubSearchSheet = false
+        statusToast = "已切换内嵌字幕：${track.name}"
+        scope.launch(Dispatchers.IO) {
+            subtitlePrefsStore.savePref(
+                AndroidSavedSubtitlePref(
+                    mediaKey = mediaSubtitleKey,
+                    subtitleName = track.name,
+                    mode = "EMBEDDED",
+                    embeddedTrackId = track.id,
+                    visible = true,
+                    fontSizeSp = syncConfig.fontSizeSp
+                )
+            )
+        }
+    }
+
+    fun disableAllSubtitles() {
+        controller.disableEmbeddedSubtitles()
+        syncConfig = syncConfig.copy(visible = false)
+        statusToast = "已关闭字幕"
+        scope.launch(Dispatchers.IO) {
+            val existing = subtitlePrefsStore.get(mediaSubtitleKey)
+            subtitlePrefsStore.savePref(
+                (existing ?: AndroidSavedSubtitlePref(mediaKey = mediaSubtitleKey)).copy(
+                    mode = "NONE",
+                    embeddedTrackId = -1,
+                    visible = false,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
+    }
+
     // Local subtitle picker
     val localSubPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
@@ -190,10 +243,7 @@ fun PlayerScreen(
                     }
                 }
                 parsed.onSuccess { track ->
-                    loadedSubtitle = track
-                    controller.disableEmbeddedSubtitles()
-                    showSubSearchSheet = false
-                    statusToast = "已加载本地字幕：${track.name} (${track.cues.size} 条)"
+                    applyExternalSubtitleTrack(track, "已加载本地字幕")
                 }.onFailure {
                     statusToast = "字幕解析失败：${it.message}"
                 }
@@ -212,10 +262,71 @@ fun PlayerScreen(
         }
     }
 
-    // Start playback once streamTarget is resolved
+    // Start playback once streamTarget is resolved & auto-restore last subtitle choice + sync settings
     LaunchedEffect(streamTarget?.mediaUri) {
         val uri = streamTarget?.mediaUri ?: return@LaunchedEffect
         controller.playUri(uri)
+
+        val saved = withContext(Dispatchers.IO) { subtitlePrefsStore.get(mediaSubtitleKey) }
+        if (saved != null) {
+            when (saved.mode) {
+                "NONE" -> {
+                    controller.disableEmbeddedSubtitles()
+                    loadedSubtitle = null
+                    syncConfig = syncConfig.copy(visible = false)
+                }
+                "EMBEDDED" -> {
+                    if (saved.embeddedTrackId >= 0) {
+                        controller.selectEmbeddedSubtitleTrack(saved.embeddedTrackId)
+                        syncConfig = syncConfig.copy(visible = false)
+                        if (saved.subtitleName.isNotBlank()) {
+                            statusToast = "已恢复内嵌字幕：${saved.subtitleName}"
+                        }
+                    }
+                }
+                else -> {
+                    val file = java.io.File(saved.cachedSrtPath)
+                    if (file.exists() && file.length() > 0L) {
+                        val restored = withContext(Dispatchers.IO) {
+                            runCatching { SubtitleParser.parseBytes(file.readBytes(), saved.subtitleName.ifBlank { file.name }) }.getOrNull()
+                        }
+                        if (restored != null && restored.cues.isNotEmpty()) {
+                            controller.disableEmbeddedSubtitles()
+                            loadedSubtitle = restored
+                            syncConfig = SubtitleSyncConfig(
+                                speed = saved.speed,
+                                offsetMs = saved.offsetMs,
+                                anchorVideoMs = saved.anchorVideoMs,
+                                fontSizeSp = saved.fontSizeSp,
+                                visible = saved.visible
+                            )
+                            statusToast = "已自动加载上次字幕：${saved.subtitleName}"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Persist external subtitle time-shift / speed / anchor / fontSize changes cleanly (400ms debounce)
+    LaunchedEffect(loadedSubtitle?.name, syncConfig) {
+        val activeName = loadedSubtitle?.name ?: return@LaunchedEffect
+        val existing = withContext(Dispatchers.IO) { subtitlePrefsStore.get(mediaSubtitleKey) } ?: return@LaunchedEffect
+        if (existing.mode != "EXTERNAL") return@LaunchedEffect
+        delay(400L)
+        withContext(Dispatchers.IO) {
+            subtitlePrefsStore.savePref(
+                existing.copy(
+                    subtitleName = activeName,
+                    offsetMs = syncConfig.offsetMs,
+                    speed = syncConfig.speed,
+                    anchorVideoMs = syncConfig.anchorVideoMs,
+                    fontSizeSp = syncConfig.fontSizeSp,
+                    visible = syncConfig.visible,
+                    updatedAt = System.currentTimeMillis()
+                )
+            )
+        }
     }
 
     // Auto-hide controls after 4 seconds while playing (never hide while scrubbing!)
@@ -770,7 +881,12 @@ fun PlayerScreen(
                             ) {
                                 Icon(Icons.Default.ClosedCaption, contentDescription = null, tint = ThunderCyan, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(4.dp))
-                                Text("搜索字幕", color = Color.White, style = MaterialTheme.typography.labelMedium, maxLines = 1)
+                                val subLabel = if (playback.subtitleTracks.isNotEmpty()) {
+                                    "字幕(${playback.subtitleTracks.size}内嵌)"
+                                } else {
+                                    "搜索字幕"
+                                }
+                                Text(subLabel, color = Color.White, style = MaterialTheme.typography.labelMedium, maxLines = 1)
                             }
 
                             TextButton(
@@ -834,11 +950,56 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text("全网字幕精准搜索", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                    Text("字幕轨道与全网搜索", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                     TextButton(onClick = { localSubPicker.launch(arrayOf("*/*")) }) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("本地字幕")
+                    }
+                }
+
+                // Embedded MKV/MP4 muxed subtitle detector & one-tap "关闭字幕" control
+                val isSubtitlesOff = !syncConfig.visible && playback.selectedSubtitleTrackId < 0
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = if (playback.subtitleTracks.isNotEmpty()) {
+                                "视频内封装字幕（检测到 ${playback.subtitleTracks.size} 条）"
+                            } else {
+                                "视频内封装字幕（未检测到内嵌轨道）"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (playback.subtitleTracks.isNotEmpty()) ThunderSuccess else MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FilterChip(
+                                selected = isSubtitlesOff,
+                                onClick = {
+                                    disableAllSubtitles()
+                                    showSubSearchSheet = false
+                                },
+                                label = { Text("关闭字幕", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            playback.subtitleTracks.forEach { track ->
+                                FilterChip(
+                                    selected = !isSubtitlesOff && (!syncConfig.visible || loadedSubtitle == null) && playback.selectedSubtitleTrackId == track.id,
+                                    onClick = { selectEmbeddedTrack(track) },
+                                    label = { Text(track.name, style = MaterialTheme.typography.labelSmall) }
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -897,10 +1058,7 @@ fun PlayerScreen(
                                             runCatching { SubtitleParser.parseBytes(file.readBytes(), file.name) }
                                         }
                                         parsed.onSuccess { track ->
-                                            loadedSubtitle = track
-                                            controller.disableEmbeddedSubtitles()
-                                            showSubSearchSheet = false
-                                            statusToast = "已加载内置字幕：${track.name} (${track.cues.size} 条)"
+                                            applyExternalSubtitleTrack(track, "已加载内置字幕")
                                         }.onFailure { err ->
                                             statusToast = "加载内置字幕失败：${err.message}"
                                         }
@@ -967,10 +1125,7 @@ fun PlayerScreen(
                                             )
                                             isDownloadingSubId = null
                                             result.onSuccess { track ->
-                                                loadedSubtitle = track
-                                                controller.disableEmbeddedSubtitles()
-                                                showSubSearchSheet = false
-                                                statusToast = "字幕已加载：${track.name} (${track.cues.size} 条)"
+                                                applyExternalSubtitleTrack(track, "字幕已加载")
                                             }.onFailure { err ->
                                                 statusToast = "加载失败：${err.message}"
                                             }
@@ -1065,20 +1220,39 @@ fun PlayerScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    val activeEmbeddedName = playback.subtitleTracks
+                        .firstOrNull { it.id == playback.selectedSubtitleTrackId }?.name
+                    val isAnySubOn = (syncConfig.visible && loadedSubtitle != null) || playback.selectedSubtitleTrackId >= 0
                     Column(Modifier.weight(1f)) {
                         Text("字幕时移与倍率调节", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                         Text(
-                            text = loadedSubtitle?.let { "${it.name} (${it.format} · ${it.cues.size} 条)" }
-                                ?: "尚未加载外挂字幕（请先点击「搜索字幕」）",
+                            text = when {
+                                syncConfig.visible && loadedSubtitle != null ->
+                                    "外挂：${loadedSubtitle!!.name} (${loadedSubtitle!!.format} · ${loadedSubtitle!!.cues.size} 条)"
+                                activeEmbeddedName != null ->
+                                    "内嵌：$activeEmbeddedName（时移/倍率仅作用于外挂字幕）"
+                                else -> "当前已关闭字幕（可在「搜索字幕」中开启）"
+                            },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
+                            maxLines = 2,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                     Switch(
-                        checked = syncConfig.visible,
-                        onCheckedChange = { syncConfig = syncConfig.copy(visible = it) }
+                        checked = isAnySubOn,
+                        onCheckedChange = { enabled ->
+                            if (!enabled) {
+                                disableAllSubtitles()
+                            } else if (loadedSubtitle != null) {
+                                controller.disableEmbeddedSubtitles()
+                                syncConfig = syncConfig.copy(visible = true)
+                            } else if (playback.subtitleTracks.isNotEmpty()) {
+                                selectEmbeddedTrack(playback.subtitleTracks.first())
+                            } else {
+                                syncConfig = syncConfig.copy(visible = true)
+                            }
+                        }
                     )
                 }
 
