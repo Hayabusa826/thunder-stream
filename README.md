@@ -1,6 +1,46 @@
-# 雷影下载 ThunderStream (Android)
+<p align="center">
+  <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="96" alt="ThunderStream Icon" />
+</p>
 
-一款类似安卓端迅雷的开源下载与边下边播视频 App（Kotlin + Jetpack Compose + Material 3）。
+<h1 align="center">雷影下载 ThunderStream (Android)</h1>
+
+<p align="center">
+  一款类似安卓端迅雷的开源下载与边下边播视频 App（Kotlin + Jetpack Compose + Material 3）<br/>
+  支持 Magnet / BT / eD2k / HTTP / 迅雷链 · 四级分片边下边播 · 迅雷/OpenSubtitles/射手多源字幕匹配
+</p>
+
+## 界面预览
+
+<table>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/01-downloads.png" width="240" alt="下载任务列表" /><br/>
+      <sub><b>下载任务列表</b><br/>支持 Magnet / BT / eD2k / HTTP 实时速率与节点监控</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/02-folder-picker.png" width="240" alt="文件夹选择性下载" /><br/>
+      <sub><b>文件夹选择性下载</b><br/>对齐手机迅雷，一键仅选视频与按需勾选文件</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/03-player.png" width="240" alt="全格式边下边播" /><br/>
+      <sub><b>全格式边下边播播放器</b><br/>LibVLC 硬解、真实缓冲进度条与右下角全屏切换</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center">
+      <img src="docs/screenshots/04-subtitle-search.png" width="240" alt="全网字幕精准搜索" /><br/>
+      <sub><b>全网多源字幕搜索</b><br/>免密钥聚合迅雷云库 / OpenSubtitles / 种子内置字幕</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/05-subtitle-sync.png" width="240" alt="字幕时移与倍率调节" /><br/>
+      <sub><b>字幕时移与倍率调节</b><br/>常用时移置顶微调、帧率倍率预设与锚点锁定</sub>
+    </td>
+    <td align="center">
+      <img src="docs/screenshots/06-settings.png" width="240" alt="设置与字幕源配置" /><br/>
+      <sub><b>设置与引擎参数</b><br/>多字幕源扩展 Key、语言偏好与 BT 最大连接数</sub>
+    </td>
+  </tr>
+</table>
 
 ## 核心功能
 
