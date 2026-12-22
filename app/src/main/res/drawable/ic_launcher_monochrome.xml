@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Minimalist Play triangle split by a sharp lightning bolt (centered inside 66x66dp safe zone) -->
+    <!-- Left half of the Play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M39,29.5 C36.2,27.9 33,29.9 33,33.2 L33,74.8 C33,78.1 36.2,80.1 39,78.5 L45.5,74.8 L53,57.5 L42.8,57.5 L57,39.8 Z" />
+    <!-- Right half of the Play triangle -->
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:pathData="M59.2,41.1 L54.6,51.8 L64.5,51.8 L48.2,73.2 L76.8,57.2 C79.5,55.7 79.5,52.3 76.8,50.8 Z" />
+</vector>

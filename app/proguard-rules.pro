@@ -1,0 +1,3 @@
+-keep class org.libtorrent4j.** { *; }
+-keep class org.videolan.libvlc.** { *; }
+-keepattributes *Annotation*, Signature, InnerClasses

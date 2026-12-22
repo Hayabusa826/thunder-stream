@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext for local streaming proxy (127.0.0.1) and direct HTTP download links -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
