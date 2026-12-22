@@ -51,13 +51,15 @@ data class DesktopAppConfig(
 @Serializable
 data class SavedSubtitlePref(
     val mediaKey: String,
-    val subtitleName: String,
-    val cachedSrtPath: String,
+    val subtitleName: String = "",
+    val cachedSrtPath: String = "",
     val offsetMs: Long = 0L,
     val speed: Float = 1.0f,
     val anchorVideoMs: Long = 0L,
     val fontSizeSp: Int = 24,
     val visible: Boolean = true,
+    val mode: String = "EXTERNAL", // "EXTERNAL", "EMBEDDED", "NONE"
+    val embeddedTrackId: Int = -1,
     val updatedAt: Long = System.currentTimeMillis()
 )
 

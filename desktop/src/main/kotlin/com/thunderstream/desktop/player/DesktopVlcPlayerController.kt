@@ -14,6 +14,7 @@ import org.jetbrains.skia.ImageInfo
 import uk.co.caprica.vlcj.binding.support.runtime.RuntimeUtil
 import uk.co.caprica.vlcj.factory.MediaPlayerFactory
 import uk.co.caprica.vlcj.media.MediaRef
+import uk.co.caprica.vlcj.media.TrackType
 import uk.co.caprica.vlcj.player.base.MediaPlayer
 import uk.co.caprica.vlcj.player.base.MediaPlayerEventAdapter
 import uk.co.caprica.vlcj.player.embedded.EmbeddedMediaPlayer
@@ -45,6 +46,8 @@ data class DesktopPlayerState(
     val videoHeight: Int = 0,
     val audioTracks: List<DesktopTrackInfo> = emptyList(),
     val currentAudioTrackId: Int = -1,
+    val subtitleTracks: List<DesktopTrackInfo> = emptyList(),
+    val currentSubtitleTrackId: Int = -1,
     val errorMessage: String? = null,
     val vlcReady: Boolean = false,
     val vlcRuntimePath: String? = null
@@ -110,10 +113,12 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
     private var mediaPlayer: EmbeddedMediaPlayer? = null
     private val released = AtomicBoolean(false)
 
-    // Track desired audio state & re-apply once Windows WASAPI audio output stream is actually active
+    // Track desired audio & embedded subtitle state & re-apply once LibVLC streams are active
     @Volatile private var desiredVolume: Int = initialVolumePercent.coerceIn(0, 150)
     @Volatile private var desiredMuted: Boolean = false
     @Volatile private var volumeSyncRemainingTicks: Int = 0
+    @Volatile private var desiredEmbeddedSubTrackId: Int? = null
+    @Volatile private var trackRefreshTicks: Int = 0
 
     // Frame buffer synchronization (VLC native decode thread -> Compose Skia Bitmap)
     private val frameLock = Any()
@@ -214,16 +219,22 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
             player.events().addMediaPlayerEventListener(object : MediaPlayerEventAdapter() {
                 override fun playing(mp: MediaPlayer) {
                     volumeSyncRemainingTicks = 4
+                    trackRefreshTicks = 5
                     syncAudioStateAsync(mp)
+                    refreshTracksAsync(mp)
                     _state.update {
                         it.copy(
                             isPlaying = true,
                             isBuffering = false,
                             errorMessage = null,
-                            durationMs = mp.status().length().coerceAtLeast(it.durationMs),
-                            audioTracks = readAudioTracks(mp),
-                            currentAudioTrackId = mp.audio().track()
+                            durationMs = mp.status().length().coerceAtLeast(it.durationMs)
                         )
+                    }
+                }
+
+                override fun elementaryStreamAdded(mp: MediaPlayer, type: TrackType, id: Int) {
+                    if (type == TrackType.TEXT || type == TrackType.AUDIO) {
+                        refreshTracksAsync(mp)
                     }
                 }
 
@@ -252,6 +263,10 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
                     if (volumeSyncRemainingTicks > 0) {
                         syncAudioStateAsync(mp, decrementOnActiveAudio = true)
                     }
+                    if (trackRefreshTicks > 0) {
+                        trackRefreshTicks--
+                        refreshTracksAsync(mp)
+                    }
                     _state.update { it.copy(positionMs = newTime.coerceAtLeast(0L)) }
                 }
 
@@ -262,7 +277,14 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
                 }
 
                 override fun mediaChanged(mp: MediaPlayer, media: MediaRef) {
-                    _state.update { it.copy(audioTracks = emptyList(), currentAudioTrackId = -1) }
+                    _state.update {
+                        it.copy(
+                            audioTracks = emptyList(),
+                            currentAudioTrackId = -1,
+                            subtitleTracks = emptyList(),
+                            currentSubtitleTrackId = -1
+                        )
+                    }
                 }
 
                 override fun error(mp: MediaPlayer) {
@@ -303,6 +325,50 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
         }.getOrDefault(emptyList())
     }
 
+    private fun readSubtitleTracks(mp: MediaPlayer): List<DesktopTrackInfo> {
+        return runCatching {
+            mp.subpictures().trackDescriptions()
+                .filter { it.id() >= 0 }
+                .mapIndexed { index, td ->
+                    val rawDesc = td.description()?.trim().orEmpty()
+                    val cleanName = rawDesc.ifBlank { "内嵌字幕 #${index + 1}" }
+                    DesktopTrackInfo(td.id(), cleanName)
+                }
+        }.getOrDefault(emptyList())
+    }
+
+    private fun refreshTracksAsync(mp: MediaPlayer) {
+        mp.submit {
+            if (released.get()) return@submit
+            runCatching {
+                val audioList = readAudioTracks(mp)
+                val curAudio = mp.audio().track()
+                val subList = readSubtitleTracks(mp)
+                val desiredSub = desiredEmbeddedSubTrackId
+                if (desiredSub != null) {
+                    if (desiredSub < 0) {
+                        if (mp.subpictures().track() != -1) {
+                            mp.subpictures().setTrack(-1)
+                        }
+                    } else if (subList.any { it.id == desiredSub }) {
+                        if (mp.subpictures().track() != desiredSub) {
+                            mp.subpictures().setTrack(desiredSub)
+                        }
+                    }
+                }
+                val curSub = mp.subpictures().track()
+                _state.update {
+                    it.copy(
+                        audioTracks = audioList,
+                        currentAudioTrackId = curAudio,
+                        subtitleTracks = subList,
+                        currentSubtitleTrackId = curSub
+                    )
+                }
+            }
+        }
+    }
+
     private fun syncAudioStateAsync(mp: MediaPlayer, decrementOnActiveAudio: Boolean = false) {
         val targetVol = desiredVolume
         val targetMute = desiredMuted
@@ -330,12 +396,18 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
         val player = mediaPlayer ?: return
         _videoFrame.value = null
         volumeSyncRemainingTicks = 6
+        trackRefreshTicks = 6
+        desiredEmbeddedSubTrackId = null
         _state.update {
             it.copy(
                 isBuffering = true,
                 isPlaying = false,
                 positionMs = 0L,
                 durationMs = 0L,
+                audioTracks = emptyList(),
+                currentAudioTrackId = -1,
+                subtitleTracks = emptyList(),
+                currentSubtitleTrackId = -1,
                 errorMessage = null
             )
         }
@@ -417,8 +489,25 @@ class DesktopVlcPlayerController(initialVolumePercent: Int = 100) {
     }
 
     fun selectAudioTrack(trackId: Int) {
-        mediaPlayer?.audio()?.setTrack(trackId)
+        mediaPlayer?.submit {
+            if (!released.get()) {
+                runCatching { mediaPlayer?.audio()?.setTrack(trackId) }
+            }
+        }
         _state.update { it.copy(currentAudioTrackId = trackId) }
+    }
+
+    /**
+     * Selects an embedded container subtitle track by [trackId], or passes -1 to disable embedded subtitles.
+     */
+    fun selectEmbeddedSubtitleTrack(trackId: Int) {
+        desiredEmbeddedSubTrackId = trackId
+        mediaPlayer?.submit {
+            if (!released.get()) {
+                runCatching { mediaPlayer?.subpictures()?.setTrack(trackId) }
+            }
+        }
+        _state.update { it.copy(currentSubtitleTrackId = trackId) }
     }
 
     fun stop() {
