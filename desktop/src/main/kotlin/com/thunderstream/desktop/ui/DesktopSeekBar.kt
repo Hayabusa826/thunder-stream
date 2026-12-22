@@ -172,3 +172,80 @@ fun DesktopSeekBar(
         }
     }
 }
+
+/**
+ * Minimalist slim desktop volume bar (3dp track + subtle circular dot) matching YouTube / PotPlayer style.
+ */
+@OptIn(ExperimentalComposeUiApi::class)
+@Composable
+fun CompactVolumeSlider(
+    volumePercent: Int,
+    maxVolumePercent: Int = 150,
+    onVolumeChange: (Int) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    var widthPx by remember { mutableStateOf(1f) }
+    var isHovered by remember { mutableStateOf(false) }
+    var isDragging by remember { mutableStateOf(false) }
+
+    val safeMax = maxVolumePercent.coerceAtLeast(100)
+    val fraction = (volumePercent.toFloat() / safeMax.toFloat()).coerceIn(0f, 1f)
+
+    fun updateFromX(x: Float) {
+        val frac = (x / widthPx).coerceIn(0f, 1f)
+        onVolumeChange((frac * safeMax).roundToInt())
+    }
+
+    Box(
+        modifier = modifier
+            .height(26.dp)
+            .onSizeChanged { widthPx = it.width.toFloat().coerceAtLeast(1f) }
+            .onPointerEvent(PointerEventType.Enter) { isHovered = true }
+            .onPointerEvent(PointerEventType.Exit) { isHovered = false }
+            .pointerInput(safeMax) {
+                detectTapGestures { offset -> updateFromX(offset.x) }
+            }
+            .pointerInput(safeMax) {
+                detectHorizontalDragGestures(
+                    onDragStart = { offset ->
+                        isDragging = true
+                        updateFromX(offset.x)
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        updateFromX(change.position.x)
+                    },
+                    onDragEnd = { isDragging = false },
+                    onDragCancel = { isDragging = false }
+                )
+            },
+        contentAlignment = Alignment.Center
+    ) {
+        Canvas(modifier = Modifier.fillMaxWidth().height(16.dp)) {
+            val trackHeight = if (isHovered || isDragging) 4.dp.toPx() else 3.dp.toPx()
+            val centerY = size.height / 2f
+            val corner = CornerRadius(trackHeight / 2f, trackHeight / 2f)
+
+            // Base subtle track
+            drawRoundRect(
+                color = Color.White.copy(alpha = 0.24f),
+                topLeft = Offset(0f, centerY - trackHeight / 2f),
+                size = Size(size.width, trackHeight),
+                cornerRadius = corner
+            )
+            // Active fill
+            if (fraction > 0f) {
+                drawRoundRect(
+                    color = if (volumePercent > 100) ThunderAmber else ThunderCyan,
+                    topLeft = Offset(0f, centerY - trackHeight / 2f),
+                    size = Size(size.width * fraction, trackHeight),
+                    cornerRadius = corner
+                )
+            }
+            // Minimalist small circular thumb
+            val thumbRadius = if (isHovered || isDragging) 5.5.dp.toPx() else 4.dp.toPx()
+            val thumbX = (size.width * fraction).coerceIn(thumbRadius, size.width - thumbRadius)
+            drawCircle(color = Color.White, radius = thumbRadius, center = Offset(thumbX, centerY))
+        }
+    }
+}

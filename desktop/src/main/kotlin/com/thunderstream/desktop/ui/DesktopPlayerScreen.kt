@@ -626,18 +626,25 @@ fun DesktopPlayerScreen(
                                 modifier = Modifier.padding(horizontal = 6.dp)
                             )
 
-                            IconButton(onClick = { playerController.toggleMute() }) {
+                            IconButton(
+                                onClick = { playerController.toggleMute(); triggerInteraction() },
+                                modifier = Modifier.size(34.dp)
+                            ) {
                                 Icon(
                                     imageVector = if (playerState.isMuted || playerState.volume == 0) Icons.AutoMirrored.Filled.VolumeOff else Icons.AutoMirrored.Filled.VolumeUp,
                                     contentDescription = "音量",
-                                    tint = Color.White
+                                    tint = Color.White,
+                                    modifier = Modifier.size(20.dp)
                                 )
                             }
-                            Slider(
-                                value = if (playerState.isMuted) 0f else playerState.volume.toFloat(),
-                                onValueChange = { playerController.setVolume(it.roundToInt()) },
-                                valueRange = 0f..150f,
-                                modifier = Modifier.width(105.dp)
+                            CompactVolumeSlider(
+                                volumePercent = if (playerState.isMuted) 0 else playerState.volume,
+                                maxVolumePercent = 150,
+                                onVolumeChange = {
+                                    playerController.setVolume(it)
+                                    triggerInteraction()
+                                },
+                                modifier = Modifier.width(76.dp)
                             )
                         }
 
