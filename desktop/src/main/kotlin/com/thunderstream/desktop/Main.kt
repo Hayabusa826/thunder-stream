@@ -52,6 +52,20 @@ import javax.imageio.ImageIO
 import javax.swing.SwingUtilities
 
 fun main(args: Array<String>) {
+    // Configure crisp, non-blocking Skiko OpenGL rendering on Windows before AWT/Skia loads
+    if (System.getProperty("sun.java2d.d3d").isNullOrBlank()) {
+        System.setProperty("sun.java2d.d3d", "false")
+    }
+    if (System.getProperty("skiko.renderApi").isNullOrBlank()) {
+        System.setProperty("skiko.renderApi", "OPENGL")
+    }
+    if (System.getProperty("skiko.vsync.enabled").isNullOrBlank()) {
+        System.setProperty("skiko.vsync.enabled", "false")
+    }
+    if (System.getProperty("skiko.rendering.windows.waitForFrameVsyncOnRedrawImmediately").isNullOrBlank()) {
+        System.setProperty("skiko.rendering.windows.waitForFrameVsyncOnRedrawImmediately", "false")
+    }
+
     installCrashLogger()
     ensureLibtorrentNativeDll()
 
@@ -75,7 +89,7 @@ fun main(args: Array<String>) {
         val windowState = rememberWindowState(
             placement = WindowPlacement.Floating,
             position = WindowPosition.Aligned(Alignment.Center),
-            size = DpSize(1240.dp, 800.dp)
+            size = DpSize(1280.dp, 800.dp)
         )
         val appIconBitmap: ImageBitmap? = remember { loadAppIconBitmap() }
         val iconPainter = remember(appIconBitmap) { appIconBitmap?.let { BitmapPainter(it) } }

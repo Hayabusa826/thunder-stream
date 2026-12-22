@@ -103,13 +103,18 @@ compose.desktop {
 
         jvmArgs(
             "-Dfile.encoding=UTF-8",
-            "-Dsun.java2d.uiScale.enabled=true"
+            "-Dsun.java2d.uiScale.enabled=true",
+            "-Dsun.java2d.d3d=false",
+            "-Dskiko.renderApi=OPENGL",
+            "-Dskiko.vsync.enabled=false",
+            "-Dskiko.rendering.windows.waitForFrameVsyncOnRedrawImmediately=false",
+            "-Dawt.useSystemAAFontSettings=lcd"
         )
 
         nativeDistributions {
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             packageName = "ThunderStream"
-            packageVersion = "1.0.0"
+            packageVersion = "1.0.1"
             description = "ThunderStream - Magnet, BitTorrent, eD2k & HTTP Downloader with Streaming Player"
             vendor = "ThunderStream"
             includeAllModules = false

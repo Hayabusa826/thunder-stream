@@ -184,8 +184,13 @@ fun DesktopPlayerScreen(
     }
 
     fun triggerInteraction() {
-        showHud = true
-        lastInteractionAt = System.currentTimeMillis()
+        val now = System.currentTimeMillis()
+        if (!showHud) {
+            showHud = true
+            lastInteractionAt = now
+        } else if (now - lastInteractionAt >= 300L) {
+            lastInteractionAt = now
+        }
     }
 
     // Start playback and scan sidecar subtitles
