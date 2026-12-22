@@ -1,5 +1,7 @@
 package com.thunderstream.desktop.platform
 
+import com.sun.jna.platform.win32.Advapi32Util
+import com.sun.jna.platform.win32.WinReg
 import com.thunderstream.desktop.data.defaultAppDataDir
 import java.awt.FileDialog
 import java.awt.Frame
@@ -86,13 +88,11 @@ object WindowsProtocolRegistrar {
     fun isRegistered(): Boolean {
         val exe = detectCurrentExecutable()
         return runCatching {
-            val proc = ProcessBuilder("reg", "query", "HKCU\\Software\\Classes\\magnet\\shell\\open\\command", "/ve")
-                .redirectErrorStream(true)
-                .start()
-            val out = proc.inputStream.bufferedReader().readText()
-            proc.waitFor()
-            if (exe != null) out.contains(exe.absolutePath, ignoreCase = true)
-            else out.contains("ThunderStream.exe", ignoreCase = true)
+            val key = "Software\\Classes\\magnet\\shell\\open\\command"
+            if (!Advapi32Util.registryKeyExists(WinReg.HKEY_CURRENT_USER, key)) return false
+            val cmd = Advapi32Util.registryGetStringValue(WinReg.HKEY_CURRENT_USER, key, "")
+            if (exe != null) cmd.contains(exe.absolutePath, ignoreCase = true)
+            else cmd.contains("ThunderStream.exe", ignoreCase = true)
         }.getOrDefault(false)
     }
 
@@ -101,27 +101,43 @@ object WindowsProtocolRegistrar {
             ?: throw IllegalStateException("请运行打包后的 ThunderStream.exe 再启用浏览器协议接管（开发预览模式不支持直接写入 exe 路径）。")
         val exePath = exe.absolutePath
         for (scheme in SCHEMES) {
-            val rootKey = "HKCU\\Software\\Classes\\$scheme"
-            runReg("add", rootKey, "/ve", "/d", "URL:$scheme Protocol (ThunderStream)", "/f")
-            runReg("add", rootKey, "/v", "URL Protocol", "/d", "", "/f")
-            runReg("add", "$rootKey\\DefaultIcon", "/ve", "/d", "\"$exePath\",0", "/f")
-            runReg("add", "$rootKey\\shell\\open\\command", "/ve", "/d", "\"$exePath\" \"%1\"", "/f")
+            val rootKey = "Software\\Classes\\$scheme"
+            val iconKey = "$rootKey\\DefaultIcon"
+            val cmdKey = "$rootKey\\shell\\open\\command"
+
+            Advapi32Util.registryCreateKey(WinReg.HKEY_CURRENT_USER, rootKey)
+            Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, rootKey, "", "URL:$scheme Protocol (ThunderStream)")
+            Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, rootKey, "URL Protocol", "")
+
+            Advapi32Util.registryCreateKey(WinReg.HKEY_CURRENT_USER, iconKey)
+            Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, iconKey, "", "\"$exePath\",0")
+
+            Advapi32Util.registryCreateKey(WinReg.HKEY_CURRENT_USER, cmdKey)
+            Advapi32Util.registrySetStringValue(WinReg.HKEY_CURRENT_USER, cmdKey, "", "\"$exePath\" \"%1\"")
         }
         "已成功关联 magnet://、ed2k://、thunder:// 浏览器协议！"
     }
 
     fun unregister(): Result<String> = runCatching {
         for (scheme in SCHEMES) {
-            runCatching { runReg("delete", "HKCU\\Software\\Classes\\$scheme", "/f") }
+            val rootKey = "Software\\Classes\\$scheme"
+            runCatching {
+                if (Advapi32Util.registryKeyExists(WinReg.HKEY_CURRENT_USER, rootKey)) {
+                    deleteKeyRecursively(rootKey)
+                }
+            }
         }
         "已取消 magnet://、ed2k://、thunder:// 浏览器协议关联。"
     }
 
-    private fun runReg(vararg args: String) {
-        val proc = ProcessBuilder("reg", *args).redirectErrorStream(true).start()
-        val output = proc.inputStream.bufferedReader().readText()
-        val code = proc.waitFor()
-        if (code != 0) throw IllegalStateException("reg ${args.joinToString(" ")} 失败: $output")
+    private fun deleteKeyRecursively(keyPath: String) {
+        val subKeys = runCatching {
+            Advapi32Util.registryGetKeys(WinReg.HKEY_CURRENT_USER, keyPath)
+        }.getOrDefault(emptyArray())
+        for (sub in subKeys) {
+            deleteKeyRecursively("$keyPath\\$sub")
+        }
+        Advapi32Util.registryDeleteKey(WinReg.HKEY_CURRENT_USER, keyPath)
     }
 }
 

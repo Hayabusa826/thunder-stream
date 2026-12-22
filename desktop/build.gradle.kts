@@ -114,7 +114,7 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Exe, TargetFormat.Msi)
             packageName = "ThunderStream"
-            packageVersion = "1.0.1"
+            packageVersion = "1.0.2"
             description = "ThunderStream - Magnet, BitTorrent, eD2k & HTTP Downloader with Streaming Player"
             vendor = "ThunderStream"
             includeAllModules = false
