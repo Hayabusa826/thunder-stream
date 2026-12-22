@@ -400,6 +400,9 @@ class TorrentDownloadEngine {
             activeDownloads(8)
             activeSeeds(6)
             activeLimit(20)
+            setInteger(settings_pack.int_types.active_tracker_limit.swigValue(), 200)
+            setInteger(settings_pack.int_types.max_peerlist_size.swigValue(), 4000)
+            setInteger(settings_pack.int_types.max_paused_peerlist_size.swigValue(), 1000)
             downloadRateLimit(0)
             uploadRateLimit(0)
         }

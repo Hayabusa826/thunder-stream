@@ -16,6 +16,9 @@ import okhttp3.Request
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.RandomAccessFile
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.nio.ByteBuffer
@@ -68,13 +71,23 @@ class Ed2kDownloadEngine {
         val userHash: ByteArray = Ed2kProtocol.generateClientHash()
     ) {
         val fileLock = Any()
+        @Volatile var openRaf: RandomAccessFile? = null
         val discoveredPeers: MutableSet<Ed2kPeerEndpoint> = Collections.synchronizedSet(LinkedHashSet())
         val activePeerConnections = ConcurrentHashMap<String, Boolean>()
+        val peerCooldownUntilMs = ConcurrentHashMap<String, Long>()
+        val peerFailCounts = ConcurrentHashMap<String, Int>()
         val bytesWindow = AtomicLong(0L)
         @Volatile var speedBytesPerSec: Long = 0L
         @Volatile var status: DownloadStatus = DownloadStatus.DOWNLOADING
         @Volatile var errorMessage: String? = null
         @Volatile var job: Job? = null
+
+        fun closeFileHandle() {
+            synchronized(fileLock) {
+                runCatching { openRaf?.close() }
+                openRaf = null
+            }
+        }
     }
 
     private val tasks = ConcurrentHashMap<String, ActiveTask>()
@@ -129,6 +142,7 @@ class Ed2kDownloadEngine {
         val task = tasks[taskId] ?: return
         task.job?.cancel()
         task.job = null
+        task.closeFileHandle()
         if (task.status != DownloadStatus.COMPLETED) {
             task.status = DownloadStatus.PAUSED
             task.speedBytesPerSec = 0L
@@ -149,6 +163,7 @@ class Ed2kDownloadEngine {
     fun remove(taskId: String, deleteFiles: Boolean) {
         val task = tasks.remove(taskId) ?: return
         task.job?.cancel()
+        task.closeFileHandle()
         if (deleteFiles) {
             task.localFile.delete()
             task.bitmapFile.delete()
@@ -205,13 +220,14 @@ class Ed2kDownloadEngine {
 
     private suspend fun runTaskLoop(task: ActiveTask) {
         try {
-            // Pre-size sparse local file so random-access writes & streaming seeks work cleanly
+            // Pre-size sparse local file and keep ONE persistent RandomAccessFile handle open
+            // (re-opening a 2GB file every 10KB packet severely throttles Windows NTFS + Defender!)
             synchronized(task.fileLock) {
-                if (!task.localFile.exists() || task.localFile.length() < task.info.fileSize) {
-                    RandomAccessFile(task.localFile, "rw").use { raf ->
-                        raf.setLength(task.info.fileSize)
-                    }
+                val raf = RandomAccessFile(task.localFile, "rw")
+                if (raf.length() < task.info.fileSize) {
+                    raf.setLength(task.info.fileSize)
                 }
+                task.openRaf = raf
             }
 
             // Speed meter job
@@ -235,38 +251,52 @@ class Ed2kDownloadEngine {
                 }
             }
 
-            // 2) eD2k Server Discovery worker (queries multiple public servers periodically)
+            // 2) eD2k Server Discovery worker (parallel UDP global search + TCP login across all live servers)
             val serverJob = scope.launch {
                 val servers = loadFreshServers()
                 while (isActive && !task.scheduler.isComplete() && task.status == DownloadStatus.DOWNLOADING) {
-                    val queried = servers.take(6).map { srv ->
+                    // Fast UDP global source query across up to 24 servers simultaneously (< 2s)
+                    val udpJob = async {
+                        runCatching { queryServersViaUdp(task, servers.take(24)) }
+                            .getOrDefault(emptyList())
+                    }
+                    // TCP server login + OP_GETSOURCES across up to 14 servers in parallel
+                    val tcpJobs = servers.take(14).map { srv ->
                         async {
                             runCatching { queryServerForSources(task, srv) }
                                 .getOrDefault(emptyList())
                         }
-                    }.awaitAll().flatten()
-
-                    queried.forEach { task.discoveredPeers.add(it) }
-                    delay(45_000L)
+                    }
+                    val allFound = (tcpJobs.awaitAll().flatten() + udpJob.await())
+                    allFound.forEach { task.discoveredPeers.add(it) }
+                    delay(35_000L)
                 }
             }
 
-            // 3) Peer Connection Pool Manager (connects to discovered HighID eD2k peers concurrently)
+            // 3) Peer Connection Pool Manager (64 concurrent slots + fair round-robin + failure backoff)
             val peerJobs = ConcurrentHashMap<String, Job>()
+            var rrCursor = 0
             try {
                 while (scope.isActive && !task.scheduler.isComplete() && task.status == DownloadStatus.DOWNLOADING) {
-                    // Clean finished peer jobs
                     peerJobs.entries.removeIf { !it.value.isActive }
 
                     val snapshot = synchronized(task.discoveredPeers) { task.discoveredPeers.toList() }
-                    for (peer in snapshot) {
-                        if (peerJobs.size >= MAX_CONCURRENT_PEERS) break
-                        val key = "${peer.host}:${peer.port}"
-                        if (!peerJobs.containsKey(key)) {
-                            peerJobs[key] = scope.launch {
-                                runPeerWorker(task, peer)
+                    val now = System.currentTimeMillis()
+                    if (snapshot.isNotEmpty() && peerJobs.size < MAX_CONCURRENT_PEERS) {
+                        val size = snapshot.size
+                        var checked = 0
+                        while (checked < size && peerJobs.size < MAX_CONCURRENT_PEERS) {
+                            val peer = snapshot[(rrCursor + checked) % size]
+                            checked++
+                            val key = "${peer.host}:${peer.port}"
+                            val cooldownUntil = task.peerCooldownUntilMs[key] ?: 0L
+                            if (!peerJobs.containsKey(key) && now >= cooldownUntil) {
+                                peerJobs[key] = scope.launch {
+                                    runPeerWorker(task, peer)
+                                }
                             }
                         }
+                        rrCursor = (rrCursor + checked) % size
                     }
 
                     if (task.scheduler.isComplete()) {
@@ -275,7 +305,7 @@ class Ed2kDownloadEngine {
                         task.bitmapFile.delete()
                         break
                     }
-                    delay(1200L)
+                    delay(800L)
                 }
             } finally {
                 speedJob.cancel()
@@ -283,6 +313,7 @@ class Ed2kDownloadEngine {
                 webJobs.forEach { it.cancel() }
                 peerJobs.values.forEach { it.cancel() }
                 task.activePeerConnections.clear()
+                task.closeFileHandle()
             }
         } catch (e: CancellationException) {
             throw e
@@ -391,17 +422,56 @@ class Ed2kDownloadEngine {
     }
 
     /**
-     * Full eMule TCP peer worker: handshake -> file status -> queue/upload slot -> 180 KiB block streaming.
+     * Broadcasts OP_GLOBGETSOURCES2 via UDP (serverPort + 4) to all servers in parallel,
+     * discovering extra HighID peers even from servers whose TCP login slots are full.
+     */
+    private fun queryServersViaUdp(task: ActiveTask, servers: List<Ed2kServerEntry>): List<Ed2kPeerEndpoint> {
+        if (servers.isEmpty()) return emptyList()
+        val found = LinkedHashSet<Ed2kPeerEndpoint>()
+        val reqBytes = Ed2kProtocol.buildUdpGlobGetSources2Packet(task.fileHashBytes, task.info.fileSize)
+        DatagramSocket().use { udp ->
+            udp.soTimeout = 1_200
+            for (srv in servers) {
+                val udpPort = srv.port + 4
+                if (udpPort !in 1..65535) continue
+                runCatching {
+                    val addr = InetAddress.getByName(srv.host)
+                    udp.send(DatagramPacket(reqBytes, reqBytes.size, addr, udpPort))
+                }
+            }
+            val buf = ByteArray(4096)
+            val deadline = System.currentTimeMillis() + 3_500L
+            while (System.currentTimeMillis() < deadline) {
+                val pkt = DatagramPacket(buf, buf.size)
+                try {
+                    udp.receive(pkt)
+                    found.addAll(Ed2kProtocol.parseUdpGlobFoundSourcesPacket(buf, pkt.length))
+                } catch (_: java.net.SocketTimeoutException) {
+                    break
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }
+        return found.toList()
+    }
+
+    /**
+     * Full eMule TCP peer worker: handshake -> Source Exchange -> file status -> upload slot -> 180 KiB block streaming.
      */
     private suspend fun runPeerWorker(task: ActiveTask, peer: Ed2kPeerEndpoint) {
         val peerKey = "${peer.host}:${peer.port}"
         val leasedBlocks = mutableListOf<Int>()
         val compressedStreams = HashMap<Long, CompressedAccumulator>()
+        var receivedAnyData = false
+        var noFileOnPeer = false
 
         try {
             Socket().use { sock ->
-                sock.connect(InetSocketAddress(peer.host, peer.port), 7_000)
-                sock.soTimeout = 20_000
+                sock.receiveBufferSize = 512 * 1024
+                sock.tcpNoDelay = true
+                sock.connect(InetSocketAddress(peer.host, peer.port), 5_500)
+                sock.soTimeout = 18_000
                 task.activePeerConnections[peerKey] = true
 
                 val out = sock.getOutputStream()
@@ -415,6 +485,7 @@ class Ed2kDownloadEngine {
                 var peerBitfield: BitSet? = null // null == complete source or not yet sent
                 var hasUploadSlot = false
                 var sentFileRequests = false
+                var requestedSources = false
 
                 fun requestMoreBlocks() {
                     if (!hasUploadSlot || task.scheduler.isComplete()) return
@@ -442,7 +513,6 @@ class Ed2kDownloadEngine {
                             requestMoreBlocks()
                             continue
                         } else {
-                            // Keep queued peer mildly alive or exit cleanly after timeout
                             break
                         }
                     }
@@ -456,6 +526,24 @@ class Ed2kDownloadEngine {
                                 Ed2kProtocol.writePacket(out, Ed2kProtocol.PROTO_EDONKEY, Ed2kProtocol.OP_SETREQFILEID, task.fileHashBytes)
                                 Ed2kProtocol.writePacket(out, Ed2kProtocol.PROTO_EDONKEY, Ed2kProtocol.OP_STARTUPLOADREQ, task.fileHashBytes)
                             }
+                            if (!requestedSources) {
+                                requestedSources = true
+                                // Ask this peer for up to 50 additional live peers sharing the exact same file!
+                                runCatching {
+                                    Ed2kProtocol.writePacket(
+                                        out,
+                                        Ed2kProtocol.PROTO_EMULE,
+                                        Ed2kProtocol.OP_REQUESTSOURCES2,
+                                        Ed2kProtocol.buildRequestSources2Payload(task.fileHashBytes, task.info.fileSize)
+                                    )
+                                }
+                            }
+                        }
+
+                        pkt.protocol == Ed2kProtocol.PROTO_EMULE &&
+                            (pkt.opcode == Ed2kProtocol.OP_ANSWERSOURCES || pkt.opcode == Ed2kProtocol.OP_ANSWERSOURCES2) -> {
+                            val exchanged = Ed2kProtocol.parseAnswerSources(pkt.opcode, pkt.payload)
+                            exchanged.forEach { task.discoveredPeers.add(it) }
                         }
 
                         pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_FILESTATUS -> {
@@ -464,10 +552,12 @@ class Ed2kDownloadEngine {
 
                         pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_ACCEPTUPLOADREQ -> {
                             hasUploadSlot = true
+                            task.peerFailCounts.remove(peerKey)
                             requestMoreBlocks()
                         }
 
                         pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_SENDINGPART -> {
+                            receivedAnyData = true
                             handleRawPartData(task, pkt.payload, is64Bit = false)
                             if (leasedBlocks.any { task.scheduler.isBlockCompleted(it) }) {
                                 requestMoreBlocks()
@@ -475,6 +565,7 @@ class Ed2kDownloadEngine {
                         }
 
                         pkt.protocol == Ed2kProtocol.PROTO_EMULE && pkt.opcode == Ed2kProtocol.OP_SENDINGPART_I64 -> {
+                            receivedAnyData = true
                             handleRawPartData(task, pkt.payload, is64Bit = true)
                             if (leasedBlocks.any { task.scheduler.isBlockCompleted(it) }) {
                                 requestMoreBlocks()
@@ -483,6 +574,7 @@ class Ed2kDownloadEngine {
 
                         pkt.protocol == Ed2kProtocol.PROTO_EMULE &&
                             (pkt.opcode == Ed2kProtocol.OP_COMPRESSEDPART || pkt.opcode == Ed2kProtocol.OP_COMPRESSEDPART_I64) -> {
+                            receivedAnyData = true
                             handleCompressedPartData(
                                 task = task,
                                 payload = pkt.payload,
@@ -494,15 +586,19 @@ class Ed2kDownloadEngine {
                             }
                         }
 
-                        pkt.protocol == Ed2kProtocol.PROTO_EDONKEY &&
-                            (pkt.opcode == Ed2kProtocol.OP_FILEREQANSNOFIL || pkt.opcode == Ed2kProtocol.OP_OUTOFPARTREQS) -> {
+                        pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_FILEREQANSNOFIL -> {
+                            noFileOnPeer = true
+                            break
+                        }
+
+                        pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_OUTOFPARTREQS -> {
                             break
                         }
 
                         pkt.protocol == Ed2kProtocol.PROTO_EDONKEY && pkt.opcode == Ed2kProtocol.OP_QUEUERANKING ||
                             pkt.protocol == Ed2kProtocol.PROTO_EMULE && pkt.opcode == Ed2kProtocol.OP_QUEUERANK -> {
-                            // Peer queued us; keep listening with a longer timeout
-                            sock.soTimeout = 60_000
+                            // Peer queued us; wait moderately then yield slot to try fresher peers if still queued
+                            sock.soTimeout = 45_000
                         }
                     }
                 }
@@ -512,7 +608,16 @@ class Ed2kDownloadEngine {
         } finally {
             task.activePeerConnections.remove(peerKey)
             leasedBlocks.forEach { task.scheduler.releaseLease(it) }
-            delay(5_000L)
+            val now = System.currentTimeMillis()
+            val cooldownMs = when {
+                receivedAnyData -> 5_000L // Fast uploading peer: reconnect quickly
+                noFileOnPeer -> 600_000L  // Peer doesn't have this file: skip for 10 minutes
+                else -> {
+                    val fails = task.peerFailCounts.merge(peerKey, 1) { old, inc -> old + inc } ?: 1
+                    (25_000L * fails.coerceAtMost(8)) // Exponential-ish backoff so dead peers never starve healthy ones
+                }
+            }
+            task.peerCooldownUntilMs[peerKey] = now + cooldownMs
         }
     }
 
@@ -569,10 +674,9 @@ class Ed2kDownloadEngine {
 
     private fun writeBytesAt(task: ActiveTask, offset: Long, data: ByteArray, dataOffset: Int, len: Int) {
         synchronized(task.fileLock) {
-            RandomAccessFile(task.localFile, "rw").use { raf ->
-                raf.seek(offset)
-                raf.write(data, dataOffset, len)
-            }
+            val raf = task.openRaf ?: RandomAccessFile(task.localFile, "rw").also { task.openRaf = it }
+            raf.seek(offset)
+            raf.write(data, dataOffset, len)
         }
     }
 
@@ -612,6 +716,6 @@ class Ed2kDownloadEngine {
     }
 
     companion object {
-        private const val MAX_CONCURRENT_PEERS = 16
+        private const val MAX_CONCURRENT_PEERS = 64
     }
 }

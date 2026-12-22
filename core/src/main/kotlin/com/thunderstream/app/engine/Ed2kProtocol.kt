@@ -41,6 +41,8 @@ object Ed2kProtocol {
     const val OP_IDCHANGE = 0x40
     const val OP_FOUNDSOURCES = 0x42
     const val OP_FOUNDSOURCES_OBFU = 0x44
+    const val OP_GLOBGETSOURCES2 = 0x94
+    const val OP_GLOBFOUNDSOURCES = 0x96
 
     // Peer opcodes (0xE3)
     const val OP_HELLO = 0x01
@@ -63,6 +65,10 @@ object Ed2kProtocol {
     const val OP_EMULEINFOANSWER = 0x02
     const val OP_COMPRESSEDPART = 0x40
     const val OP_QUEUERANK = 0x60
+    const val OP_REQUESTSOURCES = 0x81
+    const val OP_ANSWERSOURCES = 0x82
+    const val OP_REQUESTSOURCES2 = 0x83
+    const val OP_ANSWERSOURCES2 = 0x84
     const val OP_SENDINGPART_I64 = 0xA1
     const val OP_COMPRESSEDPART_I64 = 0xA2
     const val OP_REQUESTPARTS_I64 = 0xA3
@@ -263,15 +269,91 @@ object Ed2kProtocol {
     }
 
     fun buildEmuleInfoPayload(): ByteArray {
-        val bb = ByteBuffer.allocate(32).order(ByteOrder.LITTLE_ENDIAN)
+        val bb = ByteBuffer.allocate(64).order(ByteOrder.LITTLE_ENDIAN)
         bb.put(0x32.toByte()) // client version 0.50
         bb.put(0x01.toByte()) // eMule protocol version 1
-        bb.putInt(1)          // 1 tag: ET_COMPRESSION = 1
+        bb.putInt(3)          // 3 tags: compression + source exchange + extended requests
+        // Tag 1: ET_COMPRESSION (0x20) = 1
         bb.put(0x03.toByte())
         bb.putShort(1)
         bb.put(0x20.toByte())
         bb.putInt(1)
+        // Tag 2: ET_SOURCEEXCHANGE (0x23) = 4 (supports OP_REQUESTSOURCES2 / OP_ANSWERSOURCES2)
+        bb.put(0x03.toByte())
+        bb.putShort(1)
+        bb.put(0x23.toByte())
+        bb.putInt(4)
+        // Tag 3: ET_EXTENDEDREQUEST (0x25) = 2
+        bb.put(0x03.toByte())
+        bb.putShort(1)
+        bb.put(0x25.toByte())
+        bb.putInt(2)
         return bb.array().copyOf(bb.position())
+    }
+
+    fun buildRequestSources2Payload(fileHash: ByteArray, fileSize: Long): ByteArray {
+        val bb = ByteBuffer.allocate(1 + 2 + 16 + 8).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put(1.toByte()) // SourceExchange2 protocol version 1
+        bb.putShort(0)     // options = 0
+        bb.put(fileHash, 0, 16)
+        bb.putLong(fileSize)
+        return bb.array()
+    }
+
+    fun parseAnswerSources(opcode: Int, payload: ByteArray): List<Ed2kPeerEndpoint> {
+        val bb = ByteBuffer.wrap(payload).order(ByteOrder.LITTLE_ENDIAN)
+        val version: Int
+        if (opcode == OP_ANSWERSOURCES2) {
+            if (payload.size < 1 + 16 + 2) return emptyList()
+            version = bb.get().toInt() and 0xFF
+            bb.position(1 + 16)
+        } else {
+            if (payload.size < 16 + 2) return emptyList()
+            version = 1
+            bb.position(16)
+        }
+        val count = (bb.short.toInt() and 0xFFFF).coerceAtMost(200)
+        val peers = ArrayList<Ed2kPeerEndpoint>(count)
+        for (i in 0 until count) {
+            if (bb.remaining() < 12) break
+            val b0 = bb.get().toInt() and 0xFF
+            val b1 = bb.get().toInt() and 0xFF
+            val b2 = bb.get().toInt() and 0xFF
+            val b3 = bb.get().toInt() and 0xFF
+            val port = bb.short.toInt() and 0xFFFF
+            // Skip peer's server IP (4) + server port (2)
+            bb.position(bb.position() + 6)
+            // Version >= 2 includes 16-byte userHash; version >= 4 includes 1-byte cryptOpts
+            if (version >= 2 && bb.remaining() >= 16) {
+                bb.position(bb.position() + 16)
+            }
+            if (version >= 4 && bb.remaining() >= 1) {
+                bb.get()
+            }
+            val isHighId = b3 != 0 && b0 != 0 && b0 != 127 && port in 1..65535
+            if (isHighId) {
+                peers.add(Ed2kPeerEndpoint("$b0.$b1.$b2.$b3", port))
+            }
+        }
+        return peers
+    }
+
+    fun buildUdpGlobGetSources2Packet(fileHash: ByteArray, fileSize: Long): ByteArray {
+        val payload = buildGetSourcesPayload(fileHash, fileSize)
+        val bb = ByteBuffer.allocate(2 + payload.size).order(ByteOrder.LITTLE_ENDIAN)
+        bb.put(PROTO_EDONKEY.toByte())
+        bb.put(OP_GLOBGETSOURCES2.toByte())
+        bb.put(payload)
+        return bb.array()
+    }
+
+    fun parseUdpGlobFoundSourcesPacket(packet: ByteArray, length: Int): List<Ed2kPeerEndpoint> {
+        if (length < 2 + 16 + 1) return emptyList()
+        val proto = packet[0].toInt() and 0xFF
+        val opcode = packet[1].toInt() and 0xFF
+        if (proto != PROTO_EDONKEY || opcode != OP_GLOBFOUNDSOURCES) return emptyList()
+        val payload = packet.copyOfRange(2, length)
+        return parseFoundSources(OP_FOUNDSOURCES, payload)
     }
 
     fun buildRequestPartsPayload(
