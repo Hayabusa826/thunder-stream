@@ -2,14 +2,22 @@
   <img src="app/src/main/res/mipmap-xxxhdpi/ic_launcher_round.png" width="96" alt="ThunderStream Icon" />
 </p>
 
-<h1 align="center">雷影下载 ThunderStream (Android)</h1>
+<h1 align="center">雷影下载 ThunderStream (Android &amp; Windows)</h1>
 
 <p align="center">
-  一款类似安卓端迅雷的开源下载与边下边播视频 App（Kotlin + Jetpack Compose + Material 3）<br/>
+  一款类似迅雷的开源跨平台下载与边下边播视频应用（Kotlin + Compose Multiplatform + Material 3）<br/>
   支持 Magnet / BT / eD2k / HTTP / 迅雷链 · 四级分片边下边播 · 迅雷/OpenSubtitles/射手多源字幕匹配
 </p>
 
 ## 界面预览
+
+### Windows 桌面端
+
+<p align="center">
+  <img src="docs/screenshots/07-windows-desktop.png" width="760" alt="ThunderStream Windows 桌面端" />
+</p>
+
+### Android 移动端
 
 <table>
   <tr>
@@ -73,52 +81,56 @@
 
 ## 项目目录结构
 
+项目采用 **`:core` + `:app` (Android) + `:desktop` (Windows)** 共享核心架构，两端共用同一套 BT / eD2k / HTTP 下载引擎、本地 Range 边下边播代理与多源字幕精准匹配引擎：
+
 ```text
-app/src/main/java/com/thunderstream/app/
-├── ThunderStreamApp.kt                 # Application 与依赖初始化
-├── MainActivity.kt                     # Compose Navigation 与外部磁力/电驴/迅雷/种子 Intent 接管
-├── data/
-│   ├── DownloadModels.kt               # Room 实体、UI 模型与视频 MIME 判断
-│   ├── AppDatabase.kt                  # Room 本地任务持久化
-│   └── SettingsRepository.kt           # DataStore 设置与字幕 API Key 存储
-├── engine/
-│   ├── LinkParser.kt                   # Magnet / eD2k / HTTP / thunder / flashget / qqdl 解析器
-│   ├── TorrentDownloadEngine.kt        # libtorrent4j 高速引擎、选择性文件下载与四级流式调度器
-│   ├── Ed2kProtocol.kt                 # eD2k 二进制协议编解码、server.met 解析与 180KiB 分块调度
-│   ├── Ed2kDownloadEngine.kt           # 原生 eD2k 多服务器找源、节点直连与 HTTP 镜像引擎
-│   ├── HttpDownloadEngine.kt           # OkHttp 断点续传与实时流式读取引擎
-│   ├── MediaExportHelper.kt            # MediaStore 一键导出至公共下载目录
-│   └── DownloadCoordinator.kt          # 统一任务调度、预寻址抢片与播放流地址生成
-├── streaming/
-│   └── LocalStreamServer.kt            # 本地 127.0.0.1 HTTP Range 边下边播代理服务 (BT/eD2k/HTTP)
-├── subtitle/
-│   ├── VideoHashCalculator.kt          # 迅雷 CID / OpenSubtitles MovieHash / 射手 MD5 指纹计算
-│   ├── VideoTitleParser.kt             # 视频文件名清洗（片名/年份/季集/编号）
-│   ├── SubtitleParser.kt               # SRT / ASS / SSA / VTT 解析 + ZIP/GZIP 解压 + GBK 防乱码
-│   ├── SubtitleSyncEngine.kt           # 字幕时移、倍率、锚点锁定与二分查找渲染引擎
-│   └── SubtitleSearchRepository.kt     # 迅雷云库 / OpenSubtitles / 射手 / SubtitleCat / ASSRT 聚合搜索
-├── player/
-│   └── VlcPlayerController.kt          # LibVLC 极速回环缓冲与关键帧快寻控制封装
-├── service/
-│   └── DownloadForegroundService.kt    # 后台下载保活前台服务
-└── ui/
-    ├── DownloadsScreen.kt              # 任务列表、全展开磁力/电驴确认弹窗、迅雷风格文件夹选文件面板
-    ├── PlayerScreen.kt                 # 全屏播放器、字幕覆盖层、全网搜字幕与时移/倍率调节面板
-    ├── VideoSeekBar.kt                 # 零延迟三档精度进度条（含真实连续缓冲指示）
-    ├── SettingsScreen.kt               # 字幕 API Key、语言偏好与 BT 连接上限配置
-    ├── FormatUtils.kt                  # 体积/速率/时长格式化工具
-    └── theme/Theme.kt                  # 深色赛博青蓝 Material 3 主题
+├── core/src/main/kotlin/com/thunderstream/app/    # 跨平台共享核心引擎（零平台依赖）
+│   ├── data/SharedModels.kt                       # 共享数据模型与视频 MIME 判断
+│   ├── engine/
+│   │   ├── LinkParser.kt                          # Magnet / eD2k / HTTP / thunder / flashget / qqdl 解析器
+│   │   ├── TorrentDownloadEngine.kt               # libtorrent4j 高速引擎、选择性文件下载与四级流式调度器
+│   │   ├── Ed2kProtocol.kt & Ed2kDownloadEngine.kt# 原生 eD2k 协议、多服务器找源与 180KiB 分块引擎
+│   │   ├── HttpDownloadEngine.kt                  # OkHttp 断点续传与实时流式读取引擎
+│   │   └── StreamTarget.kt                        # 边下边播目标描述符
+│   ├── streaming/LocalStreamServer.kt             # 本地 127.0.0.1 HTTP Range 边下边播代理服务
+│   ├── subtitle/                                  # 迅雷 CID/云库 / OpenSubtitles / 射手多源字幕与时移倍率引擎
+│   └── ui/FormatUtils.kt                          # 体积/速率/时长格式化工具
+├── app/                                           # Android 客户端（Jetpack Compose + Room + LibVLC Android）
+└── desktop/                                       # Windows 桌面端（Compose Desktop + libtorrent4j-windows + 内置 LibVLC）
+    └── src/main/kotlin/com/thunderstream/desktop/
+        ├── Main.kt                                # 单实例 IPC、窗口拖放 (.torrent / 视频) 与原生库自动引导
+        ├── data/DesktopStore.kt                   # %APPDATA%\ThunderStream JSON 任务与配置持久化
+        ├── engine/DesktopDownloadCoordinator.kt   # 桌面端任务调度、本地视频直播与边下边播协调器
+        ├── player/DesktopVlcPlayerController.kt   # vlcj + 内置 LibVLC x64 硬件解码帧回调播放器
+        ├── platform/WindowsIntegration.kt         # 单实例桥接、HKCU 浏览器 magnet/ed2k/thunder 协议关联与系统对话框
+        └── ui/                                    # 宽屏侧边栏任务页、全快捷键播放器、右侧字幕抽屉与设置页
 ```
 
 ## 构建与运行指南
 
-1. 准备 **JDK 17**（如 Eclipse Temurin 17）与 **Android SDK 35**（可通过 Android Studio 或官方 Android CLI 安装）。
-2. 在项目根目录执行构建：
-   ```bash
-   # 编译全 ABI 分包 Debug APK（arm64-v8a / armeabi-v7a / x86_64 / universal）
-   ./gradlew assembleDebug
+### 1. 环境准备
+- 安装 **JDK 17**（如 Eclipse Temurin 17）。
+- 如需编译 Android 版，另准备 **Android SDK 35**。
 
-   # 运行全部单元测试
-   ./gradlew testDebugUnitTest
-   ```
-3. 将 `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk` 安装到 Android 8.0+ 真机即可使用。
+### 2. Windows 桌面端（免预装 VLC / Java）
+```bash
+# 首次构建会自动从官方 NuGet 下载 VideoLAN.LibVLC.Windows x64 运行时
+# 直接运行桌面端
+./gradlew :desktop:run
+
+# 打包绿色免安装版（输出 desktop/build/compose/binaries/main/app/ThunderStream/ThunderStream.exe）
+./gradlew :desktop:createDistributable
+
+# 打包标准 Windows MSI 安装包（输出 desktop/build/compose/binaries/main/msi/）
+./gradlew :desktop:packageMsi
+```
+
+### 3. Android 移动端
+```bash
+# 编译全 ABI 分包 Debug APK（arm64-v8a / armeabi-v7a / x86_64 / universal）
+./gradlew :app:assembleDebug
+
+# 运行全部单元测试（Android + Desktop）
+./gradlew :app:testDebugUnitTest :desktop:test
+```
+将 `app/build/outputs/apk/debug/app-arm64-v8a-debug.apk` 安装到 Android 8.0+ 真机即可使用。

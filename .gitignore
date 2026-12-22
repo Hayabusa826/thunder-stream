@@ -5,9 +5,14 @@
 .DS_Store
 /build
 /app/build
+/core/build
+/desktop/build
+/desktop/vlc-runtime
 /captures
 .externalNativeBuild
 .cxx
 *.apk
 *.aab
+*.msi
+*.exe
 AGENTS.md

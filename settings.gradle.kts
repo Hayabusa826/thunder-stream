@@ -21,4 +21,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "ThunderStream"
+include(":core")
 include(":app")
+include(":desktop")

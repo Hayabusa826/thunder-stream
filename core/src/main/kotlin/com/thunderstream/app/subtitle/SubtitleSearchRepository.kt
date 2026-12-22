@@ -979,7 +979,7 @@ class SubtitleSearchRepository {
      * Deduplicates, scores by exact fingerprint + catalog code + title/episode/duration/language relevance,
      * and filters out completely irrelevant false positives.
      */
-    internal fun rankAndFilterResults(
+    fun rankAndFilterResults(
         items: List<SubtitleSearchItem>,
         context: SubtitleSearchContext,
         parsedQuery: ParsedVideoQuery,

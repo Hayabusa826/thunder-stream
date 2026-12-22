@@ -1009,9 +1009,10 @@ fun PlayerScreen(
                                                 modifier = Modifier.weight(1f)
                                             )
                                         }
-                                        if (!item.secondaryLabel.isNullOrBlank()) {
+                                        val secLabel = item.secondaryLabel
+                                        if (!secLabel.isNullOrBlank()) {
                                             Text(
-                                                text = item.secondaryLabel,
+                                                text = secLabel,
                                                 style = MaterialTheme.typography.labelSmall,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,

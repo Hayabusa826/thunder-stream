@@ -12,15 +12,6 @@ import kotlinx.coroutines.flow.map
 
 private val Context.settingsDataStore: DataStore<Preferences> by preferencesDataStore(name = "thunder_settings")
 
-data class AppSettings(
-    val openSubtitlesApiKey: String = "",
-    val subDlApiKey: String = "",
-    val assrtToken: String = "",
-    val preferredSubtitleLang: String = "zh", // zh, en, all
-    val maxBtConnections: Int = 400,
-    val defaultSubtitleFontSizeSp: Int = 20
-)
-
 class SettingsRepository(private val context: Context) {
 
     private object Keys {

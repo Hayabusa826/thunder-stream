@@ -31,16 +31,6 @@ import java.io.File
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
-data class StreamTarget(
-    val taskId: String,
-    val title: String,
-    val mediaUri: String,
-    val isLiveStreamProxy: Boolean,
-    val fileIndex: Int = 0,
-    val localFilePath: String? = null,
-    val fileSizeBytes: Long = 0L
-)
-
 /**
  * Central coordinator that bridges Room persistence, libtorrent4j, OkHttp HTTP downloader,
  * LocalStreamServer (边下边播), and the Foreground Service.
