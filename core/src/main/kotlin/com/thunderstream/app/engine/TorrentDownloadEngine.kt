@@ -20,6 +20,7 @@ import okhttp3.Request
 import org.libtorrent4j.AnnounceEntry
 import org.libtorrent4j.AlertListener
 import org.libtorrent4j.Priority
+import org.libtorrent4j.SessionHandle
 import org.libtorrent4j.SessionManager
 import org.libtorrent4j.SessionParams
 import org.libtorrent4j.SettingsPack
@@ -97,6 +98,7 @@ class TorrentDownloadEngine {
     private val infoHashHexByTaskId = ConcurrentHashMap<String, String>()
     private val taskIdByInfoHash = ConcurrentHashMap<String, String>()
     private val saveDirByTaskId = ConcurrentHashMap<String, File>()
+    private val metaDirByTaskId = ConcurrentHashMap<String, File>()
     private val pendingTaskByHash = ConcurrentHashMap<String, String>()
     private val lastErrorByTaskId = ConcurrentHashMap<String, String>()
     private val extraTrackersByTaskId = ConcurrentHashMap<String, List<String>>()
@@ -434,10 +436,18 @@ class TorrentDownloadEngine {
         }
     }
 
-    fun addMagnet(taskId: String, magnetUri: String, saveDir: File, knownHash: String? = null) {
+    fun addMagnet(
+        taskId: String,
+        magnetUri: String,
+        saveDir: File,
+        knownHash: String? = null,
+        metadataDir: File? = null
+    ) {
         ensureStarted()
         saveDir.mkdirs()
         saveDirByTaskId[taskId] = saveDir
+        val effectiveMetaDir = (metadataDir ?: saveDir).apply { mkdirs() }
+        metaDirByTaskId[taskId] = effectiveMetaDir
         lastErrorByTaskId.remove(taskId)
 
         val normalizedHash = knownHash?.trim()?.lowercase()?.takeIf { it.length == 40 }
@@ -458,7 +468,7 @@ class TorrentDownloadEngine {
                 //    so magnets with cached metadata skip FETCHING_METADATA completely!
                 val cachedTorrentFile = if (normalizedHash != null) {
                     withTimeoutOrNull(3_500L) {
-                        fetchCachedTorrentMetadata(normalizedHash, saveDir)
+                        fetchCachedTorrentMetadata(normalizedHash, effectiveMetaDir)
                     }
                 } else {
                     null
@@ -468,7 +478,7 @@ class TorrentDownloadEngine {
                     val ti = runCatching { TorrentInfo(cachedTorrentFile) }.getOrNull()
                     if (ti != null && ti.infoHash().toHex().equals(normalizedHash, ignoreCase = true)) {
                         extraTrackersByTaskId[taskId] = extractTrackersFromMagnet(magnetUri)
-                        downloadTorrentInfoWithSelectionGuard(taskId, ti, saveDir)
+                        downloadTorrentInfoWithSelectionGuard(taskId, ti, saveDir, effectiveMetaDir)
                         return@launch
                     }
                 }
@@ -484,10 +494,12 @@ class TorrentDownloadEngine {
         }
     }
 
-    fun addTorrentFile(taskId: String, torrentFile: File, saveDir: File) {
+    fun addTorrentFile(taskId: String, torrentFile: File, saveDir: File, metadataDir: File? = null) {
         ensureStarted()
         saveDir.mkdirs()
         saveDirByTaskId[taskId] = saveDir
+        val effectiveMetaDir = (metadataDir ?: saveDir).apply { mkdirs() }
+        metaDirByTaskId[taskId] = effectiveMetaDir
         lastErrorByTaskId.remove(taskId)
 
         scope.launch {
@@ -500,7 +512,7 @@ class TorrentDownloadEngine {
                 infoHashHexByTaskId[taskId] = hash
                 pendingTaskByHash[hash] = taskId
                 taskIdByInfoHash[hash] = taskId
-                downloadTorrentInfoWithSelectionGuard(taskId, ti, saveDir)
+                downloadTorrentInfoWithSelectionGuard(taskId, ti, saveDir, effectiveMetaDir)
             } catch (e: Exception) {
                 lastErrorByTaskId[taskId] = e.message ?: "种子文件解析失败"
             }
@@ -534,6 +546,7 @@ class TorrentDownloadEngine {
         val handle = findHandle(taskId)
         val hash = infoHashHexByTaskId.remove(taskId)
         val saveDir = saveDirByTaskId.remove(taskId)
+        val metaDir = metaDirByTaskId.remove(taskId)
         lastErrorByTaskId.remove(taskId)
         extraTrackersByTaskId.remove(taskId)
         streamingTasks.remove(taskId)
@@ -545,11 +558,20 @@ class TorrentDownloadEngine {
         }
         if (handle != null && handle.isValid) {
             try {
-                sessionManager.remove(handle)
+                if (deleteFiles) {
+                    // Safely delete ONLY this torrent's own files without wiping a shared download directory!
+                    sessionManager.remove(handle, SessionHandle.DELETE_FILES)
+                } else {
+                    sessionManager.remove(handle)
+                }
             } catch (_: Exception) {
             }
         }
-        if (deleteFiles && saveDir != null && saveDir.exists()) {
+        if (metaDir != null && metaDir != saveDir && metaDir.exists()) {
+            metaDir.deleteRecursively()
+        }
+        // Only remove saveDir itself if it is a dedicated per-task subfolder named after taskId
+        if (deleteFiles && saveDir != null && saveDir.name == taskId && saveDir.exists()) {
             saveDir.deleteRecursively()
         }
     }
@@ -567,7 +589,7 @@ class TorrentDownloadEngine {
         val validSelection = selectedIndices.filter { it in 0 until numFiles }.toSet()
         if (validSelection.isEmpty()) return
 
-        saveDirByTaskId[taskId]?.let { saveSelectedFileIndices(it, validSelection) }
+        (metaDirByTaskId[taskId] ?: saveDirByTaskId[taskId])?.let { saveSelectedFileIndices(it, validSelection) }
         awaitingSelectionTasks.remove(taskId)
         lastErrorByTaskId.remove(taskId)
 
@@ -601,9 +623,14 @@ class TorrentDownloadEngine {
         }
     }
 
-    private fun downloadTorrentInfoWithSelectionGuard(taskId: String, ti: TorrentInfo, saveDir: File) {
+    private fun downloadTorrentInfoWithSelectionGuard(
+        taskId: String,
+        ti: TorrentInfo,
+        saveDir: File,
+        metaDir: File
+    ) {
         val numFiles = ti.numFiles()
-        val savedSelection = loadSelectedFileIndices(saveDir)
+        val savedSelection = loadSelectedFileIndices(metaDir) ?: loadSelectedFileIndices(saveDir)
         if (numFiles <= 1) {
             // Single-file torrent: start downloading immediately
             val priorities = Priority.array(Priority.DEFAULT, numFiles.coerceAtLeast(1))
@@ -626,8 +653,9 @@ class TorrentDownloadEngine {
         val numFiles = info.numFiles()
         if (numFiles <= 0) return
 
+        val metaDir = metaDirByTaskId[taskId]
         val saveDir = saveDirByTaskId[taskId]
-        val savedSelection = saveDir?.let { loadSelectedFileIndices(it) }
+        val savedSelection = metaDir?.let { loadSelectedFileIndices(it) } ?: saveDir?.let { loadSelectedFileIndices(it) }
 
         if (numFiles == 1) {
             awaitingSelectionTasks.remove(taskId)
@@ -838,9 +866,10 @@ class TorrentDownloadEngine {
         streamingTasks.add(taskId)
         streamingFileIndexByTaskId[taskId] = targetIndex
         awaitingSelectionTasks.remove(taskId)
-        val existingSelection = loadSelectedFileIndices(saveDir)?.toMutableSet() ?: mutableSetOf()
+        val selectionDir = metaDirByTaskId[taskId] ?: saveDir
+        val existingSelection = loadSelectedFileIndices(selectionDir)?.toMutableSet() ?: mutableSetOf()
         if (existingSelection.add(targetIndex)) {
-            saveSelectedFileIndices(saveDir, existingSelection)
+            saveSelectedFileIndices(selectionDir, existingSelection)
         }
         // Keep base file priority at DEFAULT (NOT TOP_PRIORITY!) so our 4-tier piece window
         // (TOP_PRIORITY=7 > SIX=6 > DEFAULT=4 > LOW=1) strictly controls where 100% of bandwidth goes!

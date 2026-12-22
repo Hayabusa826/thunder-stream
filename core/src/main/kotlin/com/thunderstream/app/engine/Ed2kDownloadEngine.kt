@@ -101,7 +101,8 @@ class Ed2kDownloadEngine {
         taskId: String,
         ed2kUri: String,
         saveDir: File,
-        existingFilePath: String? = null
+        existingFilePath: String? = null,
+        bitmapDir: File? = null
     ) {
         val info = LinkParser.parseEd2kInfo(ed2kUri) ?: return
         saveDir.mkdirs()
@@ -109,7 +110,8 @@ class Ed2kDownloadEngine {
         val safeName = sanitizeFileName(info.fileName)
         val localFile = existingFilePath?.let { File(it) }?.takeIf { it.parentFile != null }
             ?: File(saveDir, safeName)
-        val bitmapFile = File(saveDir, "${localFile.name}.ed2k.bitmap")
+        val effectiveBitmapDir = (bitmapDir ?: saveDir).apply { mkdirs() }
+        val bitmapFile = File(effectiveBitmapDir, "${localFile.name}.ed2k.bitmap")
 
         val existing = tasks[taskId]
         existing?.job?.cancel()

@@ -13,6 +13,7 @@ import com.thunderstream.app.engine.TorrentDownloadEngine
 import com.thunderstream.app.streaming.LocalStreamServer
 import com.thunderstream.desktop.data.DesktopStore
 import com.thunderstream.desktop.data.DesktopTaskRecord
+import com.thunderstream.desktop.data.defaultAppDataDir
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -60,6 +61,9 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
     val rootDownloadDir: File
         get() = File(store.currentConfig.downloadRootDir).apply { mkdirs() }
 
+    private fun taskMetaDir(taskId: String): File =
+        File(File(defaultAppDataDir(), "meta"), taskId).apply { mkdirs() }
+
     init {
         scope.launch {
             torrentEngine.start(maxConnections = store.currentConfig.maxBtConnections)
@@ -79,12 +83,14 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
         }
     }
 
-    suspend fun addLink(rawInput: String): Result<DesktopTaskRecord> {
+    suspend fun addLink(rawInput: String, targetDir: File = rootDownloadDir): Result<DesktopTaskRecord> {
         val trimmed = rawInput.trim().trim('"')
+        val effectiveDir = targetDir.apply { mkdirs() }
+
         // Direct local .torrent file path passed via drag-and-drop or CLI
         val directFile = File(trimmed)
         if (directFile.exists() && directFile.isFile && directFile.extension.equals("torrent", ignoreCase = true)) {
-            return addLocalTorrentFile(directFile)
+            return addLocalTorrentFile(directFile, effectiveDir)
         }
 
         val parsed = LinkParser.parse(trimmed)
@@ -95,7 +101,7 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
         if (parsed.type == LinkType.TORRENT_FILE && parsed.resolvedUri.startsWith("file://", ignoreCase = true)) {
             val file = runCatching { File(URI(parsed.resolvedUri)) }.getOrNull()
             if (file != null && file.exists()) {
-                return addLocalTorrentFile(file)
+                return addLocalTorrentFile(file, effectiveDir)
             }
         }
 
@@ -103,11 +109,10 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
             (parsed.resolvedUri.startsWith("http://", ignoreCase = true) ||
                 parsed.resolvedUri.startsWith("https://", ignoreCase = true))
         ) {
-            return addRemoteTorrentUrl(parsed.originalUri, parsed.resolvedUri, parsed.suggestedTitle)
+            return addRemoteTorrentUrl(parsed.originalUri, parsed.resolvedUri, parsed.suggestedTitle, effectiveDir)
         }
 
         val taskId = UUID.randomUUID().toString().replace("-", "").take(16)
-        val taskDir = File(rootDownloadDir, taskId).apply { mkdirs() }
 
         val record = DesktopTaskRecord(
             id = taskId,
@@ -115,7 +120,7 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
             originalUri = parsed.originalUri,
             resolvedUri = parsed.resolvedUri,
             linkType = parsed.type.name,
-            saveDir = taskDir.absolutePath,
+            saveDir = effectiveDir.absolutePath,
             infoHash = parsed.infoHash,
             totalBytes = parsed.fileSizeBytes,
             status = if (parsed.type == LinkType.MAGNET) {
@@ -129,14 +134,18 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
         return Result.success(record)
     }
 
-    suspend fun addLocalTorrentFile(sourceFile: File): Result<DesktopTaskRecord> = withContext(Dispatchers.IO) {
+    suspend fun addLocalTorrentFile(
+        sourceFile: File,
+        targetDir: File = rootDownloadDir
+    ): Result<DesktopTaskRecord> = withContext(Dispatchers.IO) {
         runCatching {
             if (!sourceFile.exists() || !sourceFile.isFile) {
                 throw IllegalStateException("找不到种子文件：${sourceFile.name}")
             }
+            val effectiveDir = targetDir.apply { mkdirs() }
             val taskId = UUID.randomUUID().toString().replace("-", "").take(16)
-            val taskDir = File(rootDownloadDir, taskId).apply { mkdirs() }
-            val copiedTorrent = File(taskDir, "source.torrent")
+            val metaDir = taskMetaDir(taskId)
+            val copiedTorrent = File(metaDir, "source.torrent")
             sourceFile.copyTo(copiedTorrent, overwrite = true)
 
             val torrentInfo = runCatching { TorrentInfo(copiedTorrent) }.getOrNull()
@@ -152,13 +161,13 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
                 originalUri = sourceFile.absolutePath,
                 resolvedUri = copiedTorrent.absolutePath,
                 linkType = LinkType.TORRENT_FILE.name,
-                saveDir = taskDir.absolutePath,
+                saveDir = effectiveDir.absolutePath,
                 infoHash = infoHash,
                 totalBytes = torrentInfo.totalSize(),
                 status = DownloadStatus.DOWNLOADING.name
             )
             store.upsertTask(record)
-            torrentEngine.addTorrentFile(taskId, copiedTorrent, taskDir)
+            torrentEngine.addTorrentFile(taskId, copiedTorrent, effectiveDir, metadataDir = metaDir)
             record
         }
     }
@@ -166,12 +175,14 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
     private suspend fun addRemoteTorrentUrl(
         originalUri: String,
         torrentUrl: String,
-        fallbackTitle: String
+        fallbackTitle: String,
+        targetDir: File
     ): Result<DesktopTaskRecord> = withContext(Dispatchers.IO) {
         runCatching {
+            val effectiveDir = targetDir.apply { mkdirs() }
             val taskId = UUID.randomUUID().toString().replace("-", "").take(16)
-            val taskDir = File(rootDownloadDir, taskId).apply { mkdirs() }
-            val savedTorrent = File(taskDir, "source.torrent")
+            val metaDir = taskMetaDir(taskId)
+            val savedTorrent = File(metaDir, "source.torrent")
 
             val userAgents = listOf(
                 "ThunderStream/1.0 (Windows)",
@@ -212,13 +223,13 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
                 originalUri = originalUri,
                 resolvedUri = savedTorrent.absolutePath,
                 linkType = LinkType.TORRENT_FILE.name,
-                saveDir = taskDir.absolutePath,
+                saveDir = effectiveDir.absolutePath,
                 infoHash = infoHash,
                 totalBytes = torrentInfo.totalSize(),
                 status = DownloadStatus.DOWNLOADING.name
             )
             store.upsertTask(record)
-            torrentEngine.addTorrentFile(taskId, savedTorrent, taskDir)
+            torrentEngine.addTorrentFile(taskId, savedTorrent, effectiveDir, metadataDir = metaDir)
             record
         }
     }
@@ -315,35 +326,76 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
     fun deleteTask(taskId: String, deleteLocalFiles: Boolean) {
         scope.launch {
             val record = store.getTaskById(taskId)
+            val uiTask = _tasks.value.firstOrNull { it.id == taskId }
             if (record != null) {
-                when (LinkType.valueOf(record.linkType)) {
+                val type = LinkType.valueOf(record.linkType)
+                val hadLiveBtHandle = (type == LinkType.MAGNET || type == LinkType.TORRENT_FILE) &&
+                    torrentEngine.getLiveStats(taskId) != null
+                when (type) {
                     LinkType.MAGNET, LinkType.TORRENT_FILE -> torrentEngine.remove(taskId, deleteLocalFiles)
                     LinkType.HTTP -> httpEngine.remove(taskId, deleteLocalFiles)
                     LinkType.ED2K -> ed2kEngine.remove(taskId, deleteLocalFiles)
                     LinkType.UNSUPPORTED -> Unit
                 }
                 if (deleteLocalFiles) {
-                    File(record.saveDir).deleteRecursively()
+                    val saveDirFile = File(record.saveDir)
+                    if (saveDirFile.name == taskId && saveDirFile.exists()) {
+                        // Legacy per-task random subfolder: safe to delete completely
+                        saveDirFile.deleteRecursively()
+                    } else {
+                        // Shared user folder: ONLY delete this specific task's downloaded files, NEVER the shared folder!
+                        if (!hadLiveBtHandle && uiTask != null && uiTask.files.isNotEmpty()) {
+                            uiTask.files.forEach { entry ->
+                                val f = File(record.saveDir, entry.relativePath)
+                                if (f.exists() && f.isFile) f.delete()
+                            }
+                            // Remove empty torrent root subfolder if all its files were removed
+                            val torrentRoot = File(record.saveDir, record.title)
+                            if (torrentRoot.exists() && torrentRoot.isDirectory && torrentRoot.list().isNullOrEmpty()) {
+                                torrentRoot.delete()
+                            }
+                        }
+                        record.primaryFilePath?.let { p ->
+                            val pf = File(p)
+                            if (pf.exists() && pf.isFile) pf.delete()
+                        }
+                    }
                 }
+                taskMetaDir(taskId).deleteRecursively()
             }
             store.deleteTaskById(taskId)
         }
     }
 
     fun findSidecarSubtitles(taskId: String, localVideoPath: String? = null): List<File> {
-        val searchDirs = buildList {
-            _tasks.value.firstOrNull { it.id == taskId }?.let { add(File(it.saveDir)) }
-            localVideoPath?.let { File(it).parentFile }?.let { add(it) }
-        }.distinctBy { it.absolutePath.lowercase() }
-
         val exts = setOf("srt", "ass", "ssa", "vtt")
-        return searchDirs.flatMap { dir ->
-            if (!dir.exists()) emptyList()
-            else dir.walkTopDown()
-                .maxDepth(3)
-                .filter { it.isFile && it.length() > 0L && it.extension.lowercase() in exts }
+        val task = _tasks.value.firstOrNull { it.id == taskId }
+
+        // 1. For BT tasks with known file entries, collect sidecar subtitles belonging strictly to this torrent
+        val fromTaskFiles = task?.files
+            ?.filter { it.name.substringAfterLast('.', "").lowercase() in exts }
+            ?.map { File(task.saveDir, it.relativePath) }
+            ?.filter { it.isFile && it.length() > 0L }
+            .orEmpty()
+
+        // 2. Scan the video file's immediate parent folder (matching stem if inside a shared root download folder)
+        val fromVideoDir = localVideoPath?.let { path ->
+            val videoFile = File(path)
+            val parent = videoFile.parentFile ?: return@let emptyList()
+            val isSharedRoot = parent.absolutePath.equals(rootDownloadDir.absolutePath, ignoreCase = true)
+            val stem = videoFile.nameWithoutExtension.lowercase()
+            if (!parent.exists()) emptyList()
+            else parent.walkTopDown()
+                .maxDepth(if (isSharedRoot) 1 else 2)
+                .filter { f ->
+                    f.isFile && f.length() > 0L && f.extension.lowercase() in exts &&
+                        (!isSharedRoot || f.nameWithoutExtension.lowercase().startsWith(stem))
+                }
                 .toList()
-        }.distinctBy { it.absolutePath.lowercase() }
+        }.orEmpty()
+
+        return (fromTaskFiles + fromVideoDir)
+            .distinctBy { it.absolutePath.lowercase() }
             .sortedBy { it.name.lowercase() }
     }
 
@@ -476,6 +528,9 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
             val f = File(task.saveDir, largest.relativePath)
             if (f.exists()) return f
         }
+        // Check if multi-file torrent created a named subfolder directly inside saveDir
+        val namedFolder = File(task.saveDir, task.title)
+        if (namedFolder.exists()) return namedFolder
         val dir = File(task.saveDir)
         return if (dir.exists()) dir else null
     }
@@ -503,17 +558,19 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
 
     private fun startEngineForTask(record: DesktopTaskRecord) {
         val saveDir = File(record.saveDir).apply { mkdirs() }
+        val metaDir = if (saveDir.name == record.id) saveDir else taskMetaDir(record.id)
         when (LinkType.valueOf(record.linkType)) {
             LinkType.MAGNET -> torrentEngine.addMagnet(
                 taskId = record.id,
                 magnetUri = record.resolvedUri,
                 saveDir = saveDir,
-                knownHash = record.infoHash
+                knownHash = record.infoHash,
+                metadataDir = metaDir
             )
             LinkType.TORRENT_FILE -> {
                 val torrentFile = File(record.resolvedUri)
                 if (torrentFile.exists()) {
-                    torrentEngine.addTorrentFile(record.id, torrentFile, saveDir)
+                    torrentEngine.addTorrentFile(record.id, torrentFile, saveDir, metadataDir = metaDir)
                 }
             }
             LinkType.HTTP -> httpEngine.startDownload(
@@ -527,7 +584,8 @@ class DesktopDownloadCoordinator(val store: DesktopStore) {
                 taskId = record.id,
                 ed2kUri = record.resolvedUri,
                 saveDir = saveDir,
-                existingFilePath = record.primaryFilePath
+                existingFilePath = record.primaryFilePath,
+                bitmapDir = metaDir
             )
             LinkType.UNSUPPORTED -> Unit
         }

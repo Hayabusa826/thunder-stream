@@ -114,11 +114,8 @@ fun main(args: Array<String>) {
             if (file.exists() && file.isFile) {
                 when {
                     file.extension.equals("torrent", ignoreCase = true) -> {
-                        scope.launch {
-                            coordinator.addLocalTorrentFile(file)
-                                .onSuccess { showToast("已添加种子任务：${it.title}") }
-                                .onFailure { showToast(it.message ?: "导入种子失败") }
-                        }
+                        // Show confirm dialog so the user can review/pick save folder (defaulting to default folder)
+                        pendingExternalLink = file.absolutePath
                     }
                     VideoFileUtils.isVideoFile(file.name) -> {
                         activeStreamTarget = coordinator.createLocalVideoStreamTarget(file)

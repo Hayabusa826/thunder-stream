@@ -1,8 +1,14 @@
 package com.thunderstream.desktop.platform
 
+import com.sun.jna.Native
+import com.sun.jna.Pointer
+import com.sun.jna.WString
 import com.sun.jna.platform.win32.Advapi32Util
+import com.sun.jna.platform.win32.Ole32
 import com.sun.jna.platform.win32.WinReg
+import com.sun.jna.win32.StdCallLibrary
 import com.thunderstream.desktop.data.defaultAppDataDir
+import java.awt.Desktop
 import java.awt.FileDialog
 import java.awt.Frame
 import java.io.BufferedReader
@@ -13,6 +19,7 @@ import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
 import javax.swing.JFileChooser
+import javax.swing.UIManager
 import kotlin.concurrent.thread
 
 /**
@@ -141,14 +148,54 @@ object WindowsProtocolRegistrar {
     }
 }
 
+private interface NativeShell32Select : StdCallLibrary {
+    fun ILCreateFromPathW(pszPath: WString): Pointer?
+    fun ILFree(pidl: Pointer?)
+    fun SHOpenFolderAndSelectItems(pidlFolder: Pointer, cidl: Int, apidl: Pointer?, dwFlags: Int): Int
+
+    companion object {
+        val INSTANCE: NativeShell32Select by lazy {
+            Native.load("shell32", NativeShell32Select::class.java)
+        }
+    }
+}
+
 object WindowsSystemActions {
+    /**
+     * Accurately opens Windows Explorer and selects [target] via native Win32 SHOpenFolderAndSelectItems
+     * (handles spaces, parentheses, commas, and CJK paths cleanly without explorer.exe quoting bugs).
+     */
     fun openInExplorer(target: File) {
-        runCatching {
-            if (target.isFile) {
-                ProcessBuilder("explorer.exe", "/select,${target.absolutePath}").start()
-            } else {
-                val dir = if (target.exists()) target else target.parentFile ?: return
-                ProcessBuilder("explorer.exe", dir.absolutePath).start()
+        thread(name = "ThunderStream-Explorer", isDaemon = true) {
+            runCatching {
+                val canonical = runCatching { target.canonicalFile }.getOrDefault(target.absoluteFile)
+                if (canonical.exists() && canonical.isFile) {
+                    val hrInit = Ole32.INSTANCE.CoInitializeEx(Pointer.NULL, Ole32.COINIT_APARTMENTTHREADED)
+                    try {
+                        val pidl = NativeShell32Select.INSTANCE.ILCreateFromPathW(WString(canonical.path))
+                        if (pidl != null) {
+                            try {
+                                val hr = NativeShell32Select.INSTANCE.SHOpenFolderAndSelectItems(pidl, 0, null, 0)
+                                if (hr == 0) return@thread
+                            } finally {
+                                NativeShell32Select.INSTANCE.ILFree(pidl)
+                            }
+                        }
+                    } finally {
+                        if (hrInit.toInt() == 0 || hrInit.toInt() == 1) {
+                            Ole32.INSTANCE.CoUninitialize()
+                        }
+                    }
+                    // Fallback: open parent folder cleanly
+                    canonical.parentFile?.takeIf { it.exists() }?.let { Desktop.getDesktop().open(it) }
+                } else {
+                    val dir = when {
+                        canonical.exists() && canonical.isDirectory -> canonical
+                        canonical.parentFile?.exists() == true -> canonical.parentFile
+                        else -> return@thread
+                    }
+                    Desktop.getDesktop().open(dir)
+                }
             }
         }
     }
@@ -170,6 +217,7 @@ object WindowsSystemActions {
     }
 
     fun chooseDirectory(title: String, initialDir: File): File? {
+        runCatching { UIManager.setLookAndFeel(UIManager.getSystemLookAndFeelClassName()) }
         val chooser = JFileChooser(initialDir.takeIf { it.exists() }).apply {
             dialogTitle = title
             fileSelectionMode = JFileChooser.DIRECTORIES_ONLY

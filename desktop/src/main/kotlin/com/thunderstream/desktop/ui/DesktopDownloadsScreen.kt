@@ -100,6 +100,7 @@ fun DesktopMainScreen(
     onShowMessage: (String) -> Unit
 ) {
     val tasks by coordinator.tasks.collectAsState()
+    val config by coordinator.store.configFlow.collectAsState()
     val pendingSelectionTaskId by coordinator.pendingFileSelectionTaskId.collectAsState()
     val scope = rememberCoroutineScope()
 
@@ -107,6 +108,7 @@ fun DesktopMainScreen(
     var searchQuery by remember { mutableStateOf("") }
     var showAddDialog by remember { mutableStateOf(false) }
     var addDialogInitialText by remember { mutableStateOf("") }
+    var pendingTorrentFile by remember { mutableStateOf<File?>(null) }
     var filePickerTaskId by remember { mutableStateOf<String?>(null) }
     var deleteConfirmTask by remember { mutableStateOf<DownloadTaskUi?>(null) }
 
@@ -313,11 +315,7 @@ fun DesktopMainScreen(
                                 onClick = {
                                     val torrent = WindowsSystemActions.chooseFile("导入本地 .torrent 种子", setOf("torrent"))
                                     if (torrent != null) {
-                                        scope.launch {
-                                            coordinator.addLocalTorrentFile(torrent)
-                                                .onSuccess { onShowMessage("已添加种子任务：${it.title}") }
-                                                .onFailure { onShowMessage(it.message ?: "导入种子失败") }
-                                        }
+                                        pendingTorrentFile = torrent
                                     }
                                 }
                             ) {
@@ -339,11 +337,7 @@ fun DesktopMainScreen(
                             onImportTorrent = {
                                 val torrent = WindowsSystemActions.chooseFile("导入本地 .torrent 种子", setOf("torrent"))
                                 if (torrent != null) {
-                                    scope.launch {
-                                        coordinator.addLocalTorrentFile(torrent)
-                                            .onSuccess { onShowMessage("已添加种子任务：${it.title}") }
-                                            .onFailure { onShowMessage(it.message ?: "导入种子失败") }
-                                    }
+                                    pendingTorrentFile = torrent
                                 }
                             }
                         )
@@ -381,26 +375,27 @@ fun DesktopMainScreen(
         }
     }
 
-    // Add Download Dialog
+    // Add Download Dialog (with per-task save folder selector defaulting to default download dir)
     if (showAddDialog) {
         AddDownloadDialog(
             initialText = addDialogInitialText,
+            defaultSaveDir = config.downloadRootDir,
             onDismiss = { showAddDialog = false },
-            onPickTorrent = {
+            onPickTorrent = { chosenSaveDir ->
                 val torrent = WindowsSystemActions.chooseFile("选择 .torrent 种子文件", setOf("torrent"))
                 if (torrent != null) {
                     showAddDialog = false
                     scope.launch {
-                        coordinator.addLocalTorrentFile(torrent)
+                        coordinator.addLocalTorrentFile(torrent, File(chosenSaveDir))
                             .onSuccess { onShowMessage("已添加种子：${it.title}") }
                             .onFailure { onShowMessage(it.message ?: "添加失败") }
                     }
                 }
             },
-            onConfirm = { link ->
+            onConfirm = { link, chosenSaveDir ->
                 showAddDialog = false
                 scope.launch {
-                    coordinator.addLink(link)
+                    coordinator.addLink(link, File(chosenSaveDir))
                         .onSuccess { onShowMessage("已开始下载：${it.title}") }
                         .onFailure { onShowMessage(it.message ?: "链接格式不支持") }
                 }
@@ -408,27 +403,91 @@ fun DesktopMainScreen(
         )
     }
 
-    // External link arrival confirm dialog (from browser magnet:// / ed2k:// / thunder://)
+    // Local .torrent import confirm dialog (lets user choose save folder, defaulting to default folder)
+    pendingTorrentFile?.let { torrentFile ->
+        var saveDir by remember(torrentFile.absolutePath, config.downloadRootDir) {
+            mutableStateOf(config.downloadRootDir)
+        }
+        AlertDialog(
+            onDismissRequest = { pendingTorrentFile = null },
+            containerColor = ThunderCard,
+            title = {
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Icon(Icons.Default.Bolt, contentDescription = null, tint = ThunderCyan)
+                    Text("导入本地 BT 种子", color = Color.White)
+                }
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(12.dp), modifier = Modifier.width(520.dp)) {
+                    Text(torrentFile.name, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                    SaveFolderPickerRow(
+                        saveDir = saveDir,
+                        onSaveDirChange = { saveDir = it }
+                    )
+                }
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        val targetDir = File(saveDir.trim().ifBlank { config.downloadRootDir })
+                        val f = torrentFile
+                        pendingTorrentFile = null
+                        scope.launch {
+                            coordinator.addLocalTorrentFile(f, targetDir)
+                                .onSuccess { onShowMessage("已添加种子任务：${it.title}") }
+                                .onFailure { onShowMessage(it.message ?: "导入种子失败") }
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = ThunderCyan, contentColor = Color(0xFF001F29))
+                ) {
+                    Text("立即下载", fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingTorrentFile = null }) { Text("取消") }
+            }
+        )
+    }
+
+    // External link or dragged .torrent arrival confirm dialog (with save folder selector)
     if (!incomingExternalLink.isNullOrBlank()) {
+        val localFile = remember(incomingExternalLink) {
+            File(incomingExternalLink.trim().trim('"')).takeIf { it.exists() && it.isFile }
+        }
         val parsed = remember(incomingExternalLink) { LinkParser.parse(incomingExternalLink) }
+        var saveDir by remember(incomingExternalLink, config.downloadRootDir) {
+            mutableStateOf(config.downloadRootDir)
+        }
         AlertDialog(
             onDismissRequest = onConsumeExternalLink,
             containerColor = ThunderCard,
             title = {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Icon(Icons.Default.Bolt, contentDescription = null, tint = ThunderCyan)
-                    Text("已接收到外部下载链接", color = Color.White)
+                    Text(
+                        if (localFile != null) "已拖入 BT 种子文件" else "已接收到外部下载链接",
+                        color = Color.White
+                    )
                 }
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text(parsed.suggestedTitle, style = MaterialTheme.typography.titleMedium, color = Color.White)
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(520.dp)) {
                     Text(
-                        "${parsed.type.name} · ${incomingExternalLink.take(120)}",
+                        localFile?.name ?: parsed.suggestedTitle,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White
+                    )
+                    Text(
+                        if (localFile != null) "TORRENT · ${localFile.absolutePath}"
+                        else "${parsed.type.name} · ${incomingExternalLink.take(120)}",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 3,
+                        maxLines = 2,
                         overflow = TextOverflow.Ellipsis
+                    )
+                    SaveFolderPickerRow(
+                        saveDir = saveDir,
+                        onSaveDirChange = { saveDir = it }
                     )
                 }
             },
@@ -436,9 +495,10 @@ fun DesktopMainScreen(
                 Button(
                     onClick = {
                         val link = incomingExternalLink
+                        val targetDir = File(saveDir.trim().ifBlank { config.downloadRootDir })
                         onConsumeExternalLink()
                         scope.launch {
-                            coordinator.addLink(link)
+                            coordinator.addLink(link, targetDir)
                                 .onSuccess { onShowMessage("已开始下载：${it.title}") }
                                 .onFailure { onShowMessage(it.message ?: "无法解析链接") }
                         }
@@ -779,13 +839,48 @@ private fun EmptyTasksPlaceholder(
 }
 
 @Composable
+private fun SaveFolderPickerRow(
+    saveDir: String,
+    onSaveDirChange: (String) -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp), modifier = Modifier.fillMaxWidth()) {
+        Text("保存到（默认选中默认下载目录）", style = MaterialTheme.typography.labelMedium, color = Color.White)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedTextField(
+                value = saveDir,
+                onValueChange = onSaveDirChange,
+                singleLine = true,
+                textStyle = MaterialTheme.typography.bodySmall,
+                modifier = Modifier.weight(1f)
+            )
+            OutlinedButton(
+                onClick = {
+                    val picked = WindowsSystemActions.chooseDirectory("选择本次下载保存目录", File(saveDir))
+                    if (picked != null) onSaveDirChange(picked.absolutePath)
+                }
+            ) {
+                Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(4.dp))
+                Text("更改")
+            }
+        }
+    }
+}
+
+@Composable
 private fun AddDownloadDialog(
     initialText: String,
+    defaultSaveDir: String,
     onDismiss: () -> Unit,
-    onPickTorrent: () -> Unit,
-    onConfirm: (String) -> Unit
+    onPickTorrent: (saveDir: String) -> Unit,
+    onConfirm: (link: String, saveDir: String) -> Unit
 ) {
     var input by remember { mutableStateOf(initialText) }
+    var saveDir by remember(defaultSaveDir) { mutableStateOf(defaultSaveDir) }
     val preview = remember(input) { if (input.isBlank()) null else LinkParser.parse(input) }
 
     AlertDialog(
@@ -793,7 +888,7 @@ private fun AddDownloadDialog(
         containerColor = ThunderCard,
         title = { Text("新建下载任务", color = Color.White) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(520.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.width(540.dp)) {
                 Text(
                     "支持 magnet:?、ed2k://、thunder://、flashget://、qqdl://、http(s):// 及 .torrent 链接",
                     style = MaterialTheme.typography.bodySmall,
@@ -815,7 +910,9 @@ private fun AddDownloadDialog(
                         Spacer(Modifier.width(6.dp))
                         Text("粘贴剪贴板")
                     }
-                    OutlinedButton(onClick = onPickTorrent) {
+                    OutlinedButton(onClick = {
+                        onPickTorrent(saveDir.trim().ifBlank { defaultSaveDir })
+                    }) {
                         Icon(Icons.Default.FolderOpen, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
                         Text("选择本地 .torrent")
@@ -830,11 +927,15 @@ private fun AddDownloadDialog(
                         color = if (ok) ThunderGreen else ThunderRed
                     )
                 }
+                SaveFolderPickerRow(
+                    saveDir = saveDir,
+                    onSaveDirChange = { saveDir = it }
+                )
             }
         },
         confirmButton = {
             Button(
-                onClick = { onConfirm(input) },
+                onClick = { onConfirm(input, saveDir.trim().ifBlank { defaultSaveDir }) },
                 enabled = input.isNotBlank() && preview?.type != LinkType.UNSUPPORTED,
                 colors = ButtonDefaults.buttonColors(containerColor = ThunderCyan, contentColor = Color(0xFF001F29))
             ) {
